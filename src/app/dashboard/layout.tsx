@@ -44,7 +44,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       )}
       {/* Mobile sidebar (hidden on desktop) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 bg-background transform transition-transform duration-200 lg:hidden ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        className={`fixed inset-y-0 left-0 z-40 w-[276px] transform transition-transform duration-200 lg:hidden ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        style={{ background: 'var(--bg)' }}
       >
         <Sidebar />
         <button onClick={closeSidebar} className="absolute top-4 right-4 p-2" aria-label="Close sidebar">
@@ -57,7 +58,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       </aside>
       <div className="flex flex-1 flex-col">
         <Topbar onToggleSidebar={() => setSidebarOpen((o) => !o)} />
-        <main className="flex-1 p-3 pt-5">{children}</main>
+        <main className="flex-1 px-3 pb-10 pt-6 sm:px-5">{children}</main>
       </div>
     </div>
   );

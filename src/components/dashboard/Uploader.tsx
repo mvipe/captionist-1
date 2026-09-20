@@ -3,19 +3,22 @@
 import { useRef, useState } from 'react';
 import { ImagePlus, Loader2, X } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { ref as storageRef, uploadBytes, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
+import { ref as storageRef, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { storage, auth } from '@/lib/firebaseClient';
 import { v4 as uuid } from 'uuid';
 import { useRouter } from 'next/navigation';
-import { extractAudioChunks } from '@/lib/audioExtract';
+import { transcribeVideo } from '@/lib/transcribeClient';
 
-const MAX_FILE = 1e9; // 1 GB — audio is extracted client-side, so video size no longer hits Whisper's 25 MB cap
+const MAX_FILE = 1e9; // 1 GB — audio is extracted client-side, so video size no longer hits the 25 MB cap
 
 export default function Uploader({ onDone }: { onDone?: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
   const [file, setFile] = useState<File | null>(null);
-  const language = 'auto'; // Whisper auto-detects; manual selection removed
+  // Language is now a real choice. Auto-detect mis-fires on Indian-accented
+  // English (whisper guesses Hindi and transliterates it into Devanagari), so
+  // the picker is back — and it defaults to English, the safe majority case.
+  const [language, setLanguage] = useState('en');
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
@@ -60,23 +63,26 @@ export default function Uploader({ onDone }: { onDone?: () => void }) {
       });
       videoUrlPromise.catch(() => {}); // handled where awaited
 
-      /* 2) Extract audio in-browser (16 kHz mono MP3, ~8-min chunks).
-            A 500 MB video becomes a few MB of audio — under Whisper's 25 MB cap. */
-      let chunks;
+      /* 2+3) Extract audio + transcribe (dual-model chunks + coverage recovery)
+              via the shared module. If in-browser decoding fails on a SMALL file
+              (odd codec), fall back to the server-side path. */
+      let allSegments, detectedLang: string, totalAudioDur: number;
+      let coveragePct = 100;
+      let syncPct = 100;
+      let accurateOk = true;
       try {
-        chunks = await extractAudioChunks(file, setPhase);
+        const r = await transcribeVideo(file, base, language, setPhase);
+        allSegments = r.segments; detectedLang = r.language; totalAudioDur = r.duration;
+        coveragePct = Math.round((r.coverage?.ratio ?? 1) * 100);
+        syncPct = Math.round((r.coverage?.anchoredRatio ?? 1) * 100);
+        accurateOk = r.coverage?.accurateOk !== false;
       } catch (err) {
-        console.warn('[uploader] audio extraction failed:', err);
+        console.warn('[uploader] client transcription failed:', err);
         if (file.size > 24 * 1024 * 1024) {
           task.cancel();
           throw new Error('Could not decode this video\'s audio in the browser — the file may be too large for this device\'s memory, or may use an unsupported codec. Try desktop Chrome, or a standard H.264/AAC MP4.');
         }
-        chunks = null; // small file → legacy direct path below
-      }
-
-      /* 3) Transcribe */
-      if (!chunks) {
-        // Legacy small-file path: server downloads the video itself
+        // Legacy small-file path: server downloads the video itself and creates the project.
         setPhase('Uploading…');
         const videoUrl = await videoUrlPromise;
         setPhase('Transcribing…');
@@ -91,66 +97,6 @@ export default function Uploader({ onDone }: { onDone?: () => void }) {
         router.push(`/dashboard/editor/${data.project.id}`);
         return;
       }
-
-      const allSegments: { start: number; end: number; text: string }[] = [];
-      let detectedLang = language;
-      let totalAudioDur = 0;
-
-      for (let i = 0; i < chunks.length; i++) {
-        const c = chunks[i];
-        setPhase(chunks.length > 1 ? `Transcribing part ${i + 1}/${chunks.length}…` : 'Transcribing…');
-
-        const aref = storageRef(storage, `${base}-audio-${i}.mp3`);
-        await uploadBytes(aref, c.blob, { contentType: 'audio/mpeg' });
-        const audioUrl = await getDownloadURL(aref);
-
-        const res = await fetch('/api/transcribe-chunk', {
-          method: 'POST', headers: await authHeaders(),
-          body: JSON.stringify({ audioUrl, language }),
-        });
-        const data = await parseJson(res);
-        if (!res.ok) throw new Error(data.error || `Chunk ${i + 1} failed (${res.status})`);
-
-        if (data.language && detectedLang === 'auto') detectedLang = data.language;
-        totalAudioDur = Math.max(totalAudioDur, c.windowEndSec);
-
-        /* Chunks overlap by a few seconds so a word spoken across a cut is
-           captured whole by at least one of them. The only thing we drop here
-           is this chunk's truncated tail — a word Whisper had to cut off at the
-           end of the audio it was given. Everything else is kept and the
-           duplicates from the overlap are removed in the merge pass below,
-           which compares how much two captions actually overlap in time rather
-           than trusting a fixed boundary (a fixed boundary dropped BOTH copies
-           of a word that ended right on the seam). */
-        const offset = c.offsetSec;
-        for (const seg of (data.segments || []) as { start: number; end: number; text: string }[]) {
-          if (!seg.text || !seg.text.trim()) continue;
-          const start = seg.start + offset;
-          const end = seg.end + offset;
-          if (!c.isLast && end >= c.audioEndSec - 0.05) continue; // truncated tail
-          allSegments.push({ start, end, text: seg.text });
-        }
-      }
-
-      /* Merge pass: drop a caption only when an already-accepted caption covers
-         more than half of it. That removes the duplicated overlap region while
-         keeping a word that merely straddles the seam. */
-      allSegments.sort((a, b) => a.start - b.start);
-      const merged: typeof allSegments = [];
-      for (const seg of allSegments) {
-        const dur = Math.max(0.01, seg.end - seg.start);
-        let covered = false;
-        for (let k = merged.length - 1; k >= 0 && k > merged.length - 12; k--) {
-          const m = merged[k];
-          if (m.end <= seg.start) break;                       // sorted: no more overlap possible
-          const ov = Math.min(m.end, seg.end) - Math.max(m.start, seg.start);
-          if (ov / dur > 0.5) { covered = true; break; }
-        }
-        if (!covered) merged.push(seg);
-      }
-      allSegments.length = 0;
-      allSegments.push(...merged);
-
       /* 4) Wait for the video upload to complete, then create the project */
       setPhase('Finishing upload…');
       const videoUrl = await videoUrlPromise;
@@ -165,7 +111,15 @@ export default function Uploader({ onDone }: { onDone?: () => void }) {
       const data = await parseJson(res);
       if (!res.ok) throw new Error(data.error || `Create failed (${res.status})`);
 
-      toast.success('Captions ready!');
+      // A dead accurate model used to be invisible — it must never be again.
+      if (!accurateOk) {
+        toast.error('Accuracy model unavailable — captions came from whisper only and will be worse. Check the console.', { duration: 8000 });
+      }
+      toast.success(
+        coveragePct >= 99 && syncPct >= 90
+          ? 'Captions ready — every voice line captioned, timing measured'
+          : `Captions ready — ${coveragePct}% of speech captioned${syncPct < 90 ? `, timing measured on ${syncPct}%` : ''}`
+      );
       setFile(null); onDone?.();
       router.push(`/dashboard/editor/${data.project.id}`);
     } catch (e: any) {
@@ -185,13 +139,13 @@ export default function Uploader({ onDone }: { onDone?: () => void }) {
           onClick={() => inputRef.current?.click()}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => { e.preventDefault(); pick(e.dataTransfer.files?.[0] || null); }}
-          className="grid w-full place-items-center rounded-2xl border border-dashed py-16 transition hover:opacity-80"
+          className="dropzone grid w-full place-items-center rounded-2xl border border-dashed py-16"
           style={{ borderColor: 'var(--border)' }}
         >
           <ImagePlus size={40} style={{ color: 'var(--text-muted)' }} />
           <p className="mt-4 font-medium">Drop your video here or click to upload</p>
           <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>Up to 1 GB — audio is extracted automatically</p>
-          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Supports: MP4, MOV</p>
+          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Supports: MP4, MOV · Hindi videos can be captioned in Roman script</p>
         </button>
       ) : (
         <div>
@@ -200,7 +154,36 @@ export default function Uploader({ onDone }: { onDone?: () => void }) {
             <button onClick={() => setFile(null)} disabled={busy}><X size={18} /></button>
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-3">
-            <span className="surface px-4 py-2.5 text-sm" style={{ color: 'var(--text-muted)' }}>Language: Auto-detect</span>
+            <label className="flex items-center gap-2.5 text-sm font-medium" style={{ color: 'var(--text-muted)' }}>
+              Language
+              <select
+                value={language}
+                onChange={(e) => setLanguage(e.target.value)}
+                disabled={busy}
+                className="select"
+              >
+                <optgroup label="Most used">
+                  <option value="en">English</option>
+                  <option value="hi-latn">Hinglish — Roman script (aaj ka video)</option>
+                  <option value="hi">Hindi — Devanagari (आज का वीडियो)</option>
+                </optgroup>
+                <optgroup label="Other languages">
+                  <option value="mr">Marathi</option>
+                  <option value="bn">Bengali</option>
+                  <option value="ta">Tamil</option>
+                  <option value="te">Telugu</option>
+                  <option value="gu">Gujarati</option>
+                  <option value="kn">Kannada</option>
+                  <option value="ml">Malayalam</option>
+                  <option value="pa">Punjabi</option>
+                  <option value="ur">Urdu</option>
+                  <option value="ne">Nepali</option>
+                </optgroup>
+                <optgroup label="Not sure">
+                  <option value="auto">Auto-detect</option>
+                </optgroup>
+              </select>
+            </label>
             <button onClick={start} disabled={busy} className="btn-primary">
               {busy ? (<><Loader2 className="animate-spin" size={18} /> {phase}{uploadPct !== null && uploadPct < 100 ? ` · video ${uploadPct}%` : ''}</>) : 'Generate Captions'}
             </button>

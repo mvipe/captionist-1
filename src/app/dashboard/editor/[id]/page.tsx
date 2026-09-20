@@ -21,6 +21,7 @@ import {
   Volume2 as SpeakerIcon, Zap, Languages, Bookmark, AlignLeft, AlignCenter, AlignRight,
   Upload, Film,
 } from 'lucide-react';
+import { transcribeVideo } from '@/lib/transcribeClient';
 
 /* ══════════════════════ types ══════════════════════ */
 
@@ -268,6 +269,9 @@ export default function EditorPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenPhase, setRegenPhase] = useState('');
+  const [videoSrc, setVideoSrc] = useState<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -471,7 +475,16 @@ export default function EditorPage() {
       if (res.ok) {
         const { project: p } = await res.json();
         setProject(p); setTitle(p.title);
-        const raw: Seg[] = (p.transcript?.segments || []).map((s: any, i: number) => ({ id: s.id ?? i, start: s.start, end: s.end, text: s.text, style: s.style }));
+        /* Guard against a caption whose end timestamp is far beyond what its own
+           words could justify (Whisper sometimes tags 3 words across 13s). Left
+           alone it freezes on screen for half the video. Clamping here fixes the
+           display for projects transcribed before the pipeline fix too. */
+        const capEnd = (text: string, start: number, end: number) => {
+          const wc = String(text || '').split(/\s+/).filter(Boolean).length || 1;
+          const limit = Math.min(4.0, wc * 0.7 + 0.6);
+          return end - start > limit ? start + limit : end;
+        };
+        const raw: Seg[] = (p.transcript?.segments || []).map((s: any, i: number) => ({ id: s.id ?? i, start: s.start, end: capEnd(s.text, s.start, s.end), text: s.text, style: s.style }));
         // Kalakar-style: 1-3 words per caption — auto-split any longer segments
         const needsSplit = raw.some((s) => s.text.trim().split(/\s+/).length > 3);
         setSegments(needsSplit ? raw.flatMap((s) => splitSegWords(s, 3, 1)) : raw);
@@ -694,20 +707,35 @@ export default function EditorPage() {
        element can sit in `waiting` forever even though the data is already
        buffered. Nudging currentTime forces the decoder to pick up again. */
     let stallTimer: any = null;
-    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+    let stallTicks = 0;
+    let nudged = false;
+    const clearStall = () => {
+      if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+      stallTicks = 0; nudged = false;
+    };
     const armStall = () => {
-      clearStall();
-      stallTimer = setTimeout(() => {
-        stallTimer = null;
-        if (v.paused || v.ended) return;
-        const t = v.currentTime;
-        // is the data for "now" actually buffered? then it's a decoder hiccup
-        let buffered = false;
-        for (let i = 0; i < v.buffered.length; i++) {
-          if (t >= v.buffered.start(i) - 0.1 && t < v.buffered.end(i) - 0.05) { buffered = true; break; }
+      if (stallTimer) return;              // already watching this stall
+      stallTicks = 0; nudged = false;
+      stallTimer = setInterval(() => {
+        if (v.paused || v.ended) { clearStall(); return; }
+        stallTicks++;
+        /* Cheap and seek-FREE: just ask it to resume. Seeking on every tick made
+           the decoder thrash — the video crawled forward a few hundredths of a
+           second at a time instead of recovering, which is the "sticks at some
+           points" bug. */
+        v.play().catch(() => {});
+        /* Only if it is STILL stuck after ~1s, and the data for "now" really is
+           buffered (a decoder hiccup rather than an empty buffer), do we nudge
+           the playhead — and only ONCE per stall. */
+        if (!nudged && stallTicks >= 4) {
+          const t = v.currentTime;
+          let buffered = false;
+          for (let i = 0; i < v.buffered.length; i++) {
+            if (t >= v.buffered.start(i) - 0.1 && t < v.buffered.end(i) - 0.05) { buffered = true; break; }
+          }
+          if (buffered) { nudged = true; v.currentTime = Math.min((v.duration || t) - 0.05, t + 0.05); }
         }
-        if (buffered) { v.currentTime = Math.min((v.duration || t) - 0.01, t + 0.02); v.play().catch(() => {}); }
-      }, 900);
+      }, 250);
     };
     const onWaiting = () => armStall();
     const onPlaying = () => clearStall();
@@ -907,6 +935,85 @@ export default function EditorPage() {
   };
   const dl = (data: string, name: string) => { const u = URL.createObjectURL(new Blob([data], { type: 'text/plain;charset=utf-8' })); const a = document.createElement('a'); a.href = u; a.download = name; a.click(); URL.revokeObjectURL(u); };
   const safeName = (title || 'captions').replace(/[^\w-]+/g, '_');
+
+  /* Play from a fully-downloaded local blob so ranged-request stalls from
+     Firebase Storage can't make the video stick mid-playback. */
+  useEffect(() => {
+    const url = project?.videoUrl;
+    if (!url) { setVideoSrc(null); return; }
+    setVideoSrc(url);                       // show immediately (may stream briefly)
+    let obj: string | null = null; let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(url); if (!r.ok || cancelled) return;
+        const b = await r.blob(); if (cancelled) return;
+        obj = URL.createObjectURL(b);
+        const v = videoRef.current; const at = v?.currentTime || 0; const wasPlaying = !!v && !v.paused;
+        setVideoSrc(obj);                    // from here it's local — no network stalls
+        const restore = () => {
+          const vv = videoRef.current;
+          if (vv) { try { vv.currentTime = at; if (wasPlaying) vv.play().catch(() => {}); } catch {} }
+          videoRef.current?.removeEventListener('loadedmetadata', restore);
+        };
+        videoRef.current?.addEventListener('loadedmetadata', restore);
+      } catch {}
+    })();
+    return () => { cancelled = true; if (obj) URL.revokeObjectURL(obj); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.videoUrl]);
+
+  /* Re-generate captions for THIS project WITHOUT re-uploading: download the
+     video, re-run the full transcription + gap-recovery pipeline, replace the
+     captions (styling is kept). Lets an existing project pick up pipeline fixes. */
+  const regenerateCaptions = async () => {
+    if (!project?.videoUrl || regenerating) return;
+    if (!confirm('Re-generate all captions for this video?\n\nThis re-runs transcription in short windows with gap recovery and re-sync, and REPLACES the current captions. Your styling and templates are kept.')) return;
+    setRegenerating(true);
+    try {
+      setRegenPhase('Downloading video…');
+      const resp = await fetch(project.videoUrl);
+      if (!resp.ok) throw new Error(`Could not fetch the video (HTTP ${resp.status})`);
+      const blob = await resp.blob();
+      const file = new File([blob], `${safeName}.mp4`, { type: blob.type || 'video/mp4' });
+      const uid = fbAuth.currentUser?.uid;
+      if (!uid) throw new Error('Not signed in');
+      const base = `captionist/${uid}/${id}-regen-${Date.now()}`;
+      // Ask which language to re-caption in. The stored language may be WRONG
+      // (early versions mis-detected English as Hindi and transliterated it into
+      // Devanagari), so we must let the user correct it rather than trusting the
+      // saved value. 'auto' is safe now — the pipeline auto-corrects to English
+      // when the model writes in Latin script.
+      const savedIsHindi = /^(hi|hindi)$/i.test(String(project.language || ''));
+      const pickLang = (typeof window !== 'undefined'
+        ? window.prompt('Re-caption language? Type: en (English), hi (Hindi), or auto', savedIsHindi ? 'hi' : 'en')
+        : 'en') || 'en';
+      const pinnedLang = pickLang.trim().toLowerCase() || 'en';
+      const { segments: fresh, coverage } = await transcribeVideo(file, base, pinnedLang, setRegenPhase);
+      if (!fresh.length) throw new Error('No speech was detected in this video.');
+      const raw: Seg[] = fresh.map((sg, i) => ({ id: i, start: sg.start, end: sg.end, text: sg.text }));
+      const needsSplit = raw.some((sg) => sg.text.trim().split(/\s+/).length > 3);
+      const next = needsSplit ? raw.flatMap((sg) => splitSegWords(sg, 3, 1)) : raw;
+      setSegments(next);
+      setRegenPhase('Saving…');
+      const text = next.map((sg) => sg.text).join(' ');
+      await authFetch(`/api/projects/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript: { text, segments: next } }) });
+      setDirty(false);
+      const pct = coverage ? Math.round(coverage.ratio * 100) : 100;
+      const sync = coverage ? Math.round(coverage.anchoredRatio * 100) : 100;
+      if (coverage && coverage.accurateOk === false) {
+        toast.error('Accuracy model unavailable — captions came from whisper only. Check the browser console.', { duration: 8000 });
+      }
+      toast.success(
+        pct >= 99 && sync >= 90
+          ? `Captions re-generated — ${next.length} lines, full voice coverage`
+          : `Captions re-generated — ${next.length} lines, ${pct}% captioned, timing measured on ${sync}%`
+      );
+    } catch (e: any) {
+      toast.error(e?.message || 'Re-generation failed');
+    } finally {
+      setRegenerating(false); setRegenPhase('');
+    }
+  };
 
   const animDur = (st: CapStyle, seg?: Seg, transitionId?: string) => {
     if (transitionId && isCustomAnim(transitionId)) {
@@ -1590,14 +1697,25 @@ export default function EditorPage() {
       <div className="flex items-center justify-between gap-2 px-4 pt-4">
         <h2 className="text-xl font-extrabold">Captions</h2>
         <div className="flex items-center gap-2">
-          <button className="grid h-9 w-9 place-items-center rounded-full" style={{ background: 'var(--editor-panel)' }}><Search size={15} /></button>
-          <button onClick={() => setShowTools((v) => !v)} className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold" style={{ background: 'var(--editor-panel)', color: showTools ? 'var(--accent)' : 'var(--text)' }}>
-            <Settings2 size={14} style={{ color: 'var(--accent)' }} /> Caption Tools <ChevronDown size={13} style={{ transform: showTools ? 'rotate(180deg)' : 'none' }} />
+          {/* NOTE: there used to be a magnifier button here with no onClick — a
+              dead control. The search field below is the real one, so the icon
+              now lives inside it where it belongs. */}
+          <button onClick={() => setShowTools((v) => !v)} className="ed-tool-btn" data-on={showTools || undefined}>
+            <Settings2 size={14} style={{ color: 'var(--accent)' }} /> Caption Tools
+            <ChevronDown size={13} style={{ transform: showTools ? 'rotate(180deg)' : 'none', transition: 'transform .18s ease' }} />
           </button>
         </div>
       </div>
       <div className="px-4 pb-2 pt-3">
-        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search captions…" className="input !py-2 text-xs" />
+        <div className="ed-search">
+          <Search size={14} style={{ color: 'var(--text-muted)' }} />
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search captions…" />
+          {search && (
+            <button onClick={() => setSearch('')} aria-label="Clear search" style={{ color: 'var(--text-muted)' }}>
+              <X size={13} />
+            </button>
+          )}
+        </div>
       </div>
       {selLines.size > 0 ? (
         <div className="mx-3 mb-2 flex items-center gap-2 rounded-xl px-3 py-2" style={{ background: 'rgba(79,140,255,.12)', border: '1px solid var(--accent)' }}>
@@ -1668,7 +1786,7 @@ export default function EditorPage() {
       <div className="flex gap-1 border-b px-3 pt-3" style={{ borderColor: 'var(--editor-border)' }}>
         {(['text', 'templates', 'transitions', 'audio'] as const).map((t) => {
           const on = tab === t; const label = t === 'audio' ? 'AI Audio' : t[0].toUpperCase() + t.slice(1);
-          return (<button key={t} onClick={() => setTab(t)} className="relative px-3 py-2.5 text-[13px] font-semibold transition" style={{ color: on ? 'var(--accent)' : 'var(--text-muted)' }}>{label}{on && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full" style={{ background: 'var(--accent)' }} />}</button>);
+          return (<button key={t} onClick={() => setTab(t)} className="ed-tab" data-on={on || undefined}>{label}{on && <span className="ed-tab-underline" />}</button>);
         })}
       </div>
 
@@ -1966,12 +2084,32 @@ export default function EditorPage() {
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col" style={{ background: 'var(--editor-bg)', color: 'var(--text)' }}>
+      {regenerating && (
+        <div className="fixed inset-0 z-[300] grid place-items-center px-4" style={{ background: 'rgba(0,0,0,0.62)' }}>
+          <div className="surface flex items-center gap-3 px-6 py-5" style={{ background: 'var(--editor-surface)' }}>
+            <Loader2 className="animate-spin" style={{ color: 'var(--accent)' }} size={22} />
+            <div>
+              <p className="font-semibold">Re-generating captions…</p>
+              <p className="text-sm" style={{ color: 'var(--text-muted)' }}>{regenPhase || 'Working…'} · keep this tab open</p>
+            </div>
+          </div>
+        </div>
+      )}
       <header className="flex items-center justify-between gap-3 border-b px-3 py-2.5 sm:px-4" style={{ borderColor: 'var(--editor-border)', background: 'var(--editor-surface)' }}>
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button onClick={() => router.push('/dashboard/projects')} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl" style={{ background: 'var(--editor-panel)' }}><ArrowLeft size={18} /></button>
           <input value={title} onChange={(e) => { setTitle(e.target.value); markDirty(); }} className="min-w-0 flex-1 truncate bg-transparent text-base font-extrabold outline-none sm:text-lg" />
+          {/* At-a-glance state: how many captions, what language, unsaved work. */}
+          <div className="hidden shrink-0 items-center gap-1.5 md:flex">
+            <span className="ed-chip">{segments.length} captions</span>
+            {project?.language && project.language !== 'unknown' && (
+              <span className="ed-chip">{project.language}</span>
+            )}
+            {dirty && <span className="ed-chip ed-chip--warn">Unsaved</span>}
+          </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button onClick={regenerateCaptions} disabled={regenerating || !project?.videoUrl} className="btn-ghost !px-2.5 !py-2 text-xs disabled:opacity-50" title="Re-transcribe this video (fixes missing / stuck captions)">{regenerating ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}<span className="hidden sm:inline"> {regenerating ? 'Working…' : 'Re-caption'}</span></button>
           <button onClick={() => dl(segments.map((s) => shown(s)).join('\n'), `${safeName}.txt`)} className="btn-ghost !px-2.5 !py-2 text-xs"><FileText size={14} /><span className="hidden sm:inline"> TXT</span></button>
           <button onClick={() => dl(buildSrt(segments), `${safeName}.srt`)} className="btn-ghost !px-2.5 !py-2 text-xs"><Download size={14} /><span className="hidden sm:inline"> SRT</span></button>
           <button onClick={save} disabled={!dirty || saving} className="btn-primary !px-3 !py-2 text-xs disabled:opacity-50">{saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}<span className="hidden sm:inline"> Save</span></button>
@@ -1985,7 +2123,7 @@ export default function EditorPage() {
             <main className="flex min-w-0 flex-1 flex-col overflow-hidden p-3 sm:p-4">
             <div ref={wrapRef} className="flex min-h-0 flex-1 items-center justify-center">
             <div ref={stageRef} className="relative overflow-hidden rounded-2xl border bg-black" style={{ borderColor: 'var(--editor-border)', width: fitW, height: fitH }}>
-              {project?.videoUrl ? (<><video ref={videoRef} src={project.videoUrl} crossOrigin="anonymous" preload="auto" onClick={togglePlay} playsInline disablePictureInPicture className="h-full w-full cursor-pointer object-contain" /><canvas ref={canvasRef} className="hidden" /></>)
+              {project?.videoUrl ? (<><video ref={videoRef} src={videoSrc || project.videoUrl} crossOrigin="anonymous" preload="auto" onClick={togglePlay} playsInline disablePictureInPicture className="h-full w-full cursor-pointer object-contain" /><canvas ref={canvasRef} className="hidden" /></>)
                 : (<div className="grid h-full place-items-center text-sm" style={{ color: 'var(--text-muted)' }}>Video preview unavailable</div>)}
               {!playing && project?.videoUrl && (
                 <button onClick={togglePlay} className="absolute inset-0 z-[4] grid place-items-center transition hover:opacity-90" style={{ background: 'rgba(0,0,0,.18)' }}>

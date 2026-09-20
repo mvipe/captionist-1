@@ -11,8 +11,16 @@ const MAX_PER_USER = 40;
 export async function GET(req: NextRequest) {
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  const snap = await adminDb.collection(COL).where('uid', '==', user.uid).orderBy('createdAt', 'desc').limit(MAX_PER_USER).get();
-  return NextResponse.json({ animations: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  // NOTE: query by uid ONLY and sort in memory. Combining .where('uid') with
+  // .orderBy('createdAt') needs a composite Firestore index that this project
+  // doesn't have — it was throwing FAILED_PRECONDITION (500) and the custom-
+  // animations panel never loaded. Sorting the (≤40) rows in JS avoids the index
+  // entirely, matching how the rest of this codebase handles it.
+  const snap = await adminDb.collection(COL).where('uid', '==', user.uid).limit(MAX_PER_USER).get();
+  const animations = snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as any) }))
+    .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+  return NextResponse.json({ animations });
 }
 
 /**

@@ -223,3 +223,218 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .marquee-track { animation: none; }
 }
+/* ═══════════════════════════════════════════════════════════════════════════
+   UI POLISH PASS
+   Native controls, surfaces and rails. Kept as CSS on the existing tokens so
+   the whole app lifts at once and light/dark stay in sync.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── Native controls follow the theme ──────────────────────────────────────
+   THE dark-mode bug: a native <select> (and its dropdown list, scrollbars,
+   checkboxes, date pickers) is painted by the OS, not by CSS. Without
+   `color-scheme` the browser paints them LIGHT even on a dark page — which is
+   why the language picker showed up as a white box. */
+:root { color-scheme: light; }
+.dark { color-scheme: dark; }
+
+select,
+select option,
+select optgroup {
+  background-color: var(--bg-soft);
+  color: var(--text);
+}
+
+/* Themed select that matches .input */
+.select {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+                    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 18px) calc(50% + 2px), calc(100% - 13px) calc(50% + 2px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  -webkit-appearance: none;
+  appearance: none;
+  @apply cursor-pointer rounded-xl py-2.5 pl-3.5 pr-10 text-sm font-medium outline-none transition;
+}
+.select:hover { border-color: var(--accent); }
+.select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+
+/* ── Surfaces get real depth ───────────────────────────────────────────── */
+.surface {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -16px rgba(0, 0, 0, 0.28);
+}
+.dark .surface {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 30px -18px rgba(0, 0, 0, 0.9);
+}
+
+/* ── Buttons ───────────────────────────────────────────────────────────── */
+.btn-primary {
+  background-image: linear-gradient(135deg, var(--accent), var(--accent-soft));
+  border: 1px solid transparent;
+}
+.btn-primary:disabled { box-shadow: none; filter: saturate(0.5); }
+.btn-ghost {
+  background: var(--bg-soft);
+}
+.btn-ghost:hover { border-color: var(--accent); opacity: 1; }
+
+/* ── Caption rail rows (kalakar-style numbered list) ───────────────────── */
+.cap-row {
+  border: 1px solid transparent;
+  border-radius: 14px;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+.cap-row:hover {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.cap-row[data-on] {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.cap-row-badge {
+  border-radius: 9px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* ── Timeline blocks ───────────────────────────────────────────────────── */
+.tl-seg {
+  border-radius: 9px;
+  backdrop-filter: blur(2px);
+  transition: transform 0.1s ease, box-shadow 0.15s ease;
+}
+.tl-seg:hover { transform: translateY(-1px); box-shadow: 0 4px 14px -6px var(--accent); }
+.tl-seg[data-on] { box-shadow: 0 0 0 1px var(--accent), 0 6px 18px -8px var(--accent); }
+
+/* ── Inputs ────────────────────────────────────────────────────────────── */
+.input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+
+/* ── Focus visibility for keyboard users ───────────────────────────────── */
+:where(button, a, [role='button']):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+/* ── Dropzone ──────────────────────────────────────────────────────────── */
+.dropzone {
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.dropzone:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   EDITOR CHROME
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Small status chips in the editor header (caption count, language, unsaved) */
+.ed-chip {
+  background: var(--editor-panel);
+  border: 1px solid var(--editor-border);
+  color: var(--text-muted);
+  @apply inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-semibold capitalize;
+}
+.ed-chip--warn {
+  background: color-mix(in srgb, #f5b74f 16%, transparent);
+  border-color: color-mix(in srgb, #f5b74f 45%, transparent);
+  color: #f5b74f;
+}
+
+/* "Caption Tools" toggle */
+.ed-tool-btn {
+  background: var(--editor-panel);
+  border: 1px solid var(--editor-border);
+  color: var(--text);
+  @apply inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold transition;
+}
+.ed-tool-btn:hover { border-color: var(--accent); }
+.ed-tool-btn[data-on] {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+/* Search field with a leading icon (replaces the old dead magnifier button) */
+.ed-search {
+  background: var(--editor-panel);
+  border: 1px solid var(--editor-border);
+  @apply flex items-center gap-2 rounded-xl px-3 py-2 transition;
+}
+.ed-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.ed-search input {
+  color: var(--text);
+  @apply w-full min-w-0 flex-1 bg-transparent text-xs outline-none;
+}
+.ed-search input::placeholder { color: var(--text-muted); }
+
+/* Inspector tabs */
+.ed-tab {
+  color: var(--text-muted);
+  @apply relative rounded-t-lg px-3.5 py-2.5 text-[13px] font-semibold transition;
+}
+.ed-tab:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.ed-tab[data-on] { color: var(--accent); }
+.ed-tab-underline {
+  background: var(--accent);
+  @apply absolute inset-x-2 -bottom-px h-0.5 rounded-full;
+}
+
+/* Editor header sits above the canvas — give it a touch of separation */
+header.ed-sticky {
+  backdrop-filter: blur(8px);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   LANDING PAGE
+   These three were REFERENCED by the landing components but never defined
+   anywhere, so the navbar rendered fully transparent, the hero had no
+   background treatment and the primary CTA had no glow. That missing layer is
+   why the page looked unfinished.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Translucent navbar so `backdrop-blur` has something to blur against. */
+:root { --navbar-bg: rgba(255, 255, 255, 0.72); }
+.dark { --navbar-bg: rgba(14, 14, 19, 0.72); }
+
+/* Hero: faint grid, masked to fade out, plus an accent bloom behind the title. */
+.hero-grid-overlay {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--border) 70%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--border) 70%, transparent) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 70% 65% at 50% 0%, #000 35%, transparent 78%);
+  mask-image: radial-gradient(ellipse 70% 65% at 50% 0%, #000 35%, transparent 78%);
+}
+.hero-grid-overlay::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 45% 38% at 50% 8%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%);
+  pointer-events: none;
+}
+
+/* Primary CTA glow. */
+.shadow-glow {
+  box-shadow: 0 0 46px -8px var(--accent), 0 12px 40px -14px rgba(0, 0, 0, 0.45);
+}
+.shadow-glow:hover {
+  box-shadow: 0 0 60px -6px var(--accent), 0 14px 46px -14px rgba(0, 0, 0, 0.5);
+}
+
+/* Section rhythm + headings on the landing page */
+.section-title {
+  @apply text-3xl font-bold tracking-tight md:text-4xl;
+}
+.section-sub {
+  color: var(--text-muted);
+  @apply mx-auto mt-3 max-w-2xl text-base;
+}

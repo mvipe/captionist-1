@@ -9,8 +9,14 @@ const COL = 'userpresetscaptionist';
 export async function GET(req: NextRequest) {
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  const snap = await adminDb.collection(COL).where('uid', '==', user.uid).orderBy('createdAt', 'desc').limit(50).get();
-  return NextResponse.json({ presets: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  // Query by uid ONLY and sort in memory — combining where('uid') with
+  // orderBy('createdAt') needs a composite index this project doesn't have,
+  // which was returning 500. Sorting the (≤50) rows in JS avoids the index.
+  const snap = await adminDb.collection(COL).where('uid', '==', user.uid).limit(50).get();
+  const presets = snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as any) }))
+    .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+  return NextResponse.json({ presets });
 }
 
 export async function POST(req: NextRequest) {

@@ -1,4 +1,6 @@
 import OpenAI, { toFile } from 'openai';
+import { alignWords, normToken, tokenize, spreadWordsOverSpan, AlignedWord, TimedWord, Span } from './align';
+import { Caption, groupIntoCaptions, sanitizeCaptions } from './captions';
 
 let client: OpenAI | null = null;
 
@@ -9,8 +11,8 @@ export function getOpenAI(): OpenAI {
     client = new OpenAI({
       apiKey,
       // Whisper uploads can be slow; give them room and retry transient drops.
-      timeout: 120_000,
-      maxRetries: 2,
+      timeout: 180_000,
+      maxRetries: 3,
       ...(process.env.OPENAI_BASE_URL ? { baseURL: process.env.OPENAI_BASE_URL } : {}),
     });
   }
@@ -22,6 +24,9 @@ export interface TranscriptSegment {
   start: number;
   end: number;
   text: string;
+  /** anchored: at least one word sat on a real whisper timestamp. Short key
+   *  because this rides in every segment of every response. */
+  a?: boolean;
 }
 
 export interface TranscriptionResult {
@@ -29,26 +34,52 @@ export interface TranscriptionResult {
   duration: number;
   text: string;
   segments: TranscriptSegment[];
+  /** Diagnostics — surfaced to the client so it can report real coverage. */
+  meta: {
+    /** which model supplied the WORDS */
+    source: 'aligned' | 'whisper-only' | 'accurate-only';
+    whisperWords: number;
+    accurateWords: number;
+    /** 0..1 share of accurate words that got a real whisper timestamp */
+    anchoredRatio: number;
+    recoveredWords: number;
+    /** false when the ACCURATE model call failed and we silently fell back to
+     *  whisper-only. This used to be invisible, which meant a dead or
+     *  unavailable model quietly disabled every accuracy improvement. */
+    accurateOk: boolean;
+    accurateError?: string;
+  };
 }
 
-// OpenAI's Whisper endpoint hard-caps uploads at 25 MB.
+// OpenAI's transcription endpoints hard-cap uploads at 25 MB.
 const MAX_BYTES = 25 * 1024 * 1024;
 
-/**
- * Transcribe an audio/video file with Whisper, returning verbose JSON with
- * per-segment timings (needed for the caption editor + SRT export).
- */
-// Map the language NAMES the UI sends (from LANGUAGES) to Whisper ISO-639-1 codes.
-// Whisper ignores an invalid value like "hindi" and silently auto-detects, which
-// drops quiet segments — pinning the real code fixes accuracy.
-const LANG_CODES: Record<string, string> = {
+/** Model that provides WORD-LEVEL TIMESTAMPS. Only whisper-1 can do this. */
+const TIMING_MODEL = process.env.OPENAI_TRANSCRIBE_MODEL || 'whisper-1';
+/** Model that provides ACCURATE TEXT (no timestamps). Much better recall on
+ *  Hindi / Indic / accented / music-backed speech than whisper-1. */
+const ACCURATE_MODEL = process.env.OPENAI_ACCURATE_MODEL || 'gpt-4o-transcribe';
+/** Set TRANSCRIBE_DUAL_MODEL=0 to fall back to whisper-only (cheaper, worse). */
+const DUAL = (process.env.TRANSCRIBE_DUAL_MODEL ?? '1') !== '0';
+
+// Map the language NAMES the UI/whisper use to ISO-639-1 codes. Whisper ignores
+// an invalid value like "hindi" and silently auto-detects, which drops quiet
+// segments — pinning the real code materially improves recall.
+export const LANG_CODES: Record<string, string> = {
   hindi: 'hi', english: 'en', nepali: 'ne', urdu: 'ur', tamil: 'ta',
   malayalam: 'ml', gujarati: 'gu', bengali: 'bn', punjabi: 'pa', telugu: 'te',
   sindhi: 'sd', marathi: 'mr', kannada: 'kn', pushto: 'ps', pashto: 'ps', malay: 'ms',
+  assamese: 'as', odia: 'or', oriya: 'or', sinhala: 'si', arabic: 'ar',
 };
 
-// Short in-script priming samples bias Whisper toward the right language/script
-// and improve continuity so it doesn't skip low-volume speech.
+export function toLangCode(language?: string): string | undefined {
+  const v = (language || '').toLowerCase().trim();
+  if (!v || v === 'auto') return undefined;
+  return LANG_CODES[v] || (v.length === 2 ? v : undefined);
+}
+
+// Short in-script priming samples bias the models toward the right language and
+// script, and improve continuity so quiet speech is not skipped.
 const PRIMING: Record<string, string> = {
   hi: 'नमस्ते। यह एक कहानी है। ध्यान से सुनिए।',
   mr: 'नमस्कार. ही एक गोष्ट आहे.',
@@ -61,101 +92,131 @@ const PRIMING: Record<string, string> = {
   gu: 'આ એક વાર્તા છે.',
   kn: 'ಇದು ಒಂದು ಕಥೆ.',
   pa: 'ਇਹ ਇੱਕ ਕਹਾਣੀ ਹੈ।',
+  as: 'এইটো এটা কাহিনী।',
+  or: 'ଏହା ଏକ କାହାଣୀ।',
 };
 
-export async function transcribeFile(
-  file: File,
-  language?: string
-): Promise<TranscriptionResult> {
+/**
+ * The prompt both models receive.
+ *
+ * We ONLY ever use rolling CONTEXT (the tail of the previous window's
+ * transcript). We deliberately do NOT inject a fixed in-script "priming"
+ * sentence any more:
+ *
+ *   A Devanagari priming prompt forced the models to WRITE in Devanagari — so an
+ *   ENGLISH video whose language was mis-detected as Hindi got transliterated
+ *   into Hindi script ("import" → "इंपोर्ट"). The priming that was meant to help
+ *   Indic recall was actively destroying English transcription. The correct,
+ *   non-destructive lever is the `language` parameter, which both models honour
+ *   without rewriting the script of what was actually said.
+ *
+ *   PRIMING is kept below only as an OPTIONAL nudge the caller can pass in
+ *   explicitly; it is never auto-applied.
+ */
+function buildPrompt(_langCode?: string, context?: string): string | undefined {
+  const ctx = (context || '').replace(/\s+/g, ' ').trim();
+  if (ctx) return ctx.length > 400 ? ctx.slice(-400) : ctx;
+  return undefined;
+}
+
+export async function transcribeFile(file: File, language?: string): Promise<TranscriptionResult> {
   const buffer = Buffer.from(await file.arrayBuffer());
   return transcribeBuffer(buffer, file.name || 'audio.mp4', file.type || 'video/mp4', language);
 }
 
-/**
- * Transcribe raw bytes (used server-side after downloading the media from
- * Firebase Storage, so the video never has to pass through the API request
- * body — which on Vercel is capped at 4.5 MB).
- */
-export async function transcribeBuffer(
+/* ── Raw model calls ─────────────────────────────────────────────────────── */
+
+interface WhisperRaw {
+  language?: string;
+  duration?: number;
+  text: string;
+  segments?: Array<{
+    id: number; start: number; end: number; text: string;
+    no_speech_prob?: number; avg_logprob?: number; compression_ratio?: number;
+  }>;
+  words?: Array<{ word: string; start: number; end: number }>;
+}
+
+async function callTimingModel(
   buffer: Buffer,
   filename: string,
   type: string,
-  language?: string
-): Promise<TranscriptionResult> {
-  if (buffer.byteLength > MAX_BYTES) {
-    throw new Error(
-      `Audio is ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB, but OpenAI Whisper accepts a maximum of 25 MB. ` +
-        `Use a shorter clip or a lower-bitrate file.`
-    );
-  }
-
+  langCode?: string,
+  context?: string
+): Promise<WhisperRaw> {
   const openai = getOpenAI();
-  const upload = await toFile(buffer, filename || 'audio.mp4', { type: type || 'video/mp4' });
-
-  const langInput = (language || '').toLowerCase().trim();
-  const langCode = LANG_CODES[langInput] || (langInput.length === 2 ? langInput : undefined);
-  const prompt = langCode ? PRIMING[langCode] : undefined;
-
-  let resp;
+  const upload = await toFile(buffer, filename || 'audio.mp3', { type: type || 'audio/mpeg' });
+  const prompt = buildPrompt(langCode, context);
   try {
-    resp = await openai.audio.transcriptions.create({
+    const resp = await openai.audio.transcriptions.create({
       file: upload,
-      model: 'whisper-1',
+      model: TIMING_MODEL,
       response_format: 'verbose_json',
       timestamp_granularities: ['segment', 'word'],
       temperature: 0,
       ...(langCode ? { language: langCode } : {}),
       ...(prompt ? { prompt } : {}),
     });
+    return resp as unknown as WhisperRaw;
   } catch (e: any) {
     const cause = e?.cause?.code || e?.cause?.message || e?.code;
     const status = e?.status ? ` (HTTP ${e.status})` : '';
     const detail = cause ? ` [${cause}]` : '';
-    throw new Error(`OpenAI request failed${status}${detail}: ${e?.message || 'unknown error'}`);
+    throw new Error(`OpenAI ${TIMING_MODEL} failed${status}${detail}: ${e?.message || 'unknown error'}`);
   }
-
-  const r = resp as unknown as {
-    language?: string;
-    duration?: number;
-    text: string;
-    segments?: Array<{
-      id: number; start: number; end: number; text: string;
-      no_speech_prob?: number; avg_logprob?: number; compression_ratio?: number;
-    }>;
-    words?: Array<{ word: string; start: number; end: number }>;
-  };
-
-  const { kept, hard } = cleanSegments(r.segments || []);
-  const words = (r.words || [])
-    .map((w) => ({ text: (w.word || '').trim(), start: w.start, end: w.end }))
-    .filter((w) => w.text);
-  // Prefer REAL per-word timestamps (exact sync); fall back to char-splitting.
-  const grouped = words.length ? groupWords(words, hard, 3) : splitSegments(kept, 20);
-  // Anything Whisper heard but the word pass missed still gets a caption.
-  const split = fillGaps(grouped, kept, 3);
-
-  return {
-    language: r.language || language || 'unknown',
-    duration: r.duration || 0,
-    text: split.map((s) => s.text).join(' '),
-    segments: split.map((s, i) => ({ id: i, start: s.start, end: s.end, text: s.text })),
-  };
 }
 
-/* ── Accuracy post-processing ─────────────────────────────────────────────
- * Whisper "hallucinates" text over silence (especially at the very start) and
- * sometimes repeats. verbose_json gives per-segment confidence we can filter on.
+async function callAccurateModel(
+  buffer: Buffer,
+  filename: string,
+  type: string,
+  langCode?: string,
+  context?: string
+): Promise<string> {
+  const openai = getOpenAI();
+  const upload = await toFile(buffer, filename || 'audio.mp3', { type: type || 'audio/mpeg' });
+  const prompt = buildPrompt(langCode, context);
+  const resp = await openai.audio.transcriptions.create({
+    file: upload,
+    model: ACCURATE_MODEL,
+    response_format: 'json',
+    ...(langCode ? { language: langCode } : {}),
+    ...(prompt ? { prompt } : {}),
+  } as any);
+  return ((resp as any)?.text || '').trim();
+}
+
+/**
+ * ACCURATE text-only transcription (no timestamps). Kept as a public helper for
+ * the gap-recovery route and for any caller that only needs words.
+ */
+export async function transcribeTextAccurate(
+  buffer: Buffer,
+  filename: string,
+  type: string,
+  language?: string
+): Promise<{ text: string }> {
+  if (buffer.byteLength > MAX_BYTES) {
+    throw new Error(`Audio is ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB; max is 25 MB.`);
+  }
+  try {
+    return { text: await callAccurateModel(buffer, filename, type, toLangCode(language)) };
+  } catch (e: any) {
+    const status = e?.status ? ` (HTTP ${e.status})` : '';
+    throw new Error(`OpenAI ${ACCURATE_MODEL} failed${status}: ${e?.message || 'unknown error'}`);
+  }
+}
+
+/* ── Hallucination filtering (deliberately minimal) ──────────────────────── */
+
+/**
+ * Only two shapes are ever rejected: the canned boilerplate whisper injects over
+ * silence, and degenerate repetition ("the the the …").
  *
- * IMPORTANT: filtering here used to be far too aggressive — a single low
- * avg_logprob (very common for Hindi/Urdu/Tamil and for quiet or accented
- * speech) threw away a whole segment, and every word inside it disappeared
- * from the caption track. That is what produced stretches of video with voice
- * but no captions. We now split rejections into two classes:
- *   - HARD  : provably not speech (boilerplate, looping garbage, silence).
- *             Words inside these spans are dropped.
- *   - SOFT  : merely low-confidence. The segment text is not trusted for the
- *             plain-text transcript, but its WORDS are still captioned, so
- *             audible speech always gets a caption.
+ * We deliberately do NOT filter on no_speech_prob / avg_logprob /
+ * compression_ratio. For Indic and other desi languages those metrics are
+ * routinely bad on PERFECTLY CLEAR speech, and filtering on them silently
+ * deleted whole stretches of real captions.
  */
 const HALLUCINATION_PATTERNS = [
   /thanks? for watching/i, /please subscribe/i, /subtitles? by/i,
@@ -173,210 +234,281 @@ function isLoopingGarbage(text: string): boolean {
   return false;
 }
 
-/**
- * Returns the segments we trust (`kept`) plus the spans we are confident hold
- * no speech at all (`hard`), which is the only thing allowed to delete words.
- */
-function cleanSegments(
-  segs: Array<{ start: number; end: number; text: string; no_speech_prob?: number; avg_logprob?: number; compression_ratio?: number }>
-): { kept: SegSpan[]; hard: SegSpan[] } {
+function cleanSegments(segs: WhisperRaw['segments']): { kept: SegSpan[]; hard: SegSpan[] } {
   const kept: SegSpan[] = [];
   const hard: SegSpan[] = [];
-
-  for (const s of segs) {
+  for (const s of segs || []) {
     const text = (s.text || '').trim();
     if (!text) continue;
-
-    const noSpeech = s.no_speech_prob ?? 0;
-    const logprob = s.avg_logprob ?? 0;
-    const compression = s.compression_ratio ?? 1;
-
-    // ── HARD rejects: this really is not speech ──────────────────────────
-    // Known boilerplate Whisper injects over silence.
-    if (HALLUCINATION_PATTERNS.some((re) => re.test(text))) { hard.push({ ...s, text }); continue; }
-    // Runaway repetition ("the the the…") — compression_ratio is the classic tell.
-    if (compression > 2.8) { hard.push({ ...s, text }); continue; }
-    if (isLoopingGarbage(text)) { hard.push({ ...s, text }); continue; }
-    // Whisper is *very* sure this span is silence AND the text is nonsense.
-    if (noSpeech > 0.85 && logprob < -0.8) { hard.push({ ...s, text }); continue; }
-
-    // ── Everything else is kept ──────────────────────────────────────────
-    // Low avg_logprob alone is NOT a reason to drop speech: Indic languages,
-    // background music, whispering and fast speech all sit well below -1.0.
+    if (HALLUCINATION_PATTERNS.some((re) => re.test(text))) { hard.push({ start: s.start, end: s.end, text }); continue; }
+    if (isLoopingGarbage(text)) { hard.push({ start: s.start, end: s.end, text }); continue; }
     kept.push({ start: s.start, end: s.end, text });
   }
-
-  // Safety net: if the filters somehow removed everything, trust the raw
-  // segments rather than returning an empty transcript.
-  if (kept.length === 0 && segs.length) {
+  // Safety net: if the filters removed everything, trust the raw segments.
+  if (!kept.length && (segs || []).length) {
     return {
-      kept: segs.filter((s) => (s.text || '').trim()).map((s) => ({ start: s.start, end: s.end, text: s.text.trim() })),
+      kept: (segs || []).filter((s) => (s.text || '').trim())
+        .map((s) => ({ start: s.start, end: s.end, text: s.text.trim() })),
       hard: [],
     };
   }
   return { kept, hard };
 }
 
-/* Kalakar-style captions: group REAL word timestamps into 1-3 word chunks,
-   breaking at punctuation and natural speech pauses. Only words that fall
-   inside a HARD-rejected (proven non-speech) span are discarded — everything
-   the model heard otherwise gets a caption. */
-function groupWords(
-  words: Array<{ text: string; start: number; end: number }>,
-  hard: SegSpan[],
-  maxWords = 3
-): Array<{ start: number; end: number; text: string }> {
-  const inHard = (t: number) => hard.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05);
-  const ws = hard.length ? words.filter((w) => !inHard((w.start + w.end) / 2)) : words;
-  const out: Array<{ start: number; end: number; text: string }> = [];
-  let cur: typeof ws = [];
-  const flush = () => {
-    if (!cur.length) return;
-    out.push({ start: cur[0].start, end: cur[cur.length - 1].end, text: cur.map((x) => x.text).join(' ') });
-    cur = [];
-  };
-  for (let i = 0; i < ws.length; i++) {
-    cur.push(ws[i]);
-    const next = ws[i + 1];
-    const gap = next ? next.start - ws[i].end : 0;
-    const punct = /[.!?,;:।]$/.test(ws[i].text);
-    if (cur.length >= maxWords || punct || gap > 0.6 || !next) flush();
+/** Split on sentence terminators without using a lookbehind (ES2017 target). */
+function splitSentences(text: string): string[] {
+  const out: string[] = [];
+  let buf = '';
+  for (const tok of (text || '').split(/\s+/)) {
+    if (!tok) continue;
+    buf = buf ? `${buf} ${tok}` : tok;
+    if (/[.!?।॥]$/.test(tok)) { out.push(buf); buf = ''; }
   }
+  if (buf) out.push(buf);
   return out;
 }
 
-/** Normalise a word for comparison (drop case + punctuation incl. Devanagari danda). */
-const normWord = (w: string) =>
-  w.toLowerCase().replace(/[.!?,;:।"'`~(){}\[\]<>+\-*/\\|@#%^&=…“”‘’]/g, '').trim();
+const stripHallucinations = (text: string): string =>
+  splitSentences(text)
+    .filter((line) => line.trim() && !HALLUCINATION_PATTERNS.some((re) => re.test(line)) && !isLoopingGarbage(line))
+    .join(' ')
+    .trim();
+
+/* ── The pipeline ────────────────────────────────────────────────────────── */
 
 /**
- * Fill silent-looking holes so that EVERY stretch of trusted speech carries a
- * caption. groupWords (real word timestamps) is the primary source, but Whisper
- * routinely omits word-level timings for quiet, fast, music-covered or accented
- * speech while STILL reporting those words in its segment text. The old version
- * only rescued a segment that had NO caption overlapping it at all — so a segment
- * that was merely *partly* captioned kept its uncaptioned middle/end silent. That
- * is the "video has voice but no caption" bug.
+ * Transcribe raw audio bytes into captions with **maximum recall**.
  *
- * We now inspect each trusted (`kept`) segment: find the time holes not covered by
- * any caption, work out which of the segment's OWN words are still missing, and
- * drop just those words into the holes. Placing only the not-yet-captioned words
- * means we never duplicate what groupWords already produced, and a real pause
- * (hole present but no missing words) is left untouched.
+ * Strategy:
+ *   1. Run the TIMING model (whisper-1, word timestamps) and the ACCURATE model
+ *      (gpt-4o-transcribe, text only) on the SAME audio, in parallel.
+ *   2. Align the accurate word sequence onto whisper's timed words, so every
+ *      accurate word gets a real (or interpolated) timestamp.
+ *   3. Re-insert any whisper word that the accurate model missed and that no
+ *      aligned word covers — so a word heard by EITHER model always survives.
+ *   4. Re-insert any word present in whisper's SEGMENT text but absent from the
+ *      caption track over that segment's span (whisper sometimes omits word
+ *      timings for quiet speech while still reporting the words).
+ *   5. Group into 1–3 word captions and normalise timings without deleting
+ *      anything.
+ *
+ * If the accurate model fails or is disabled, this degrades gracefully to the
+ * whisper-only path rather than erroring.
  */
-function fillGaps(
-  captions: Array<{ start: number; end: number; text: string }>,
-  kept: SegSpan[],
-  maxWords = 3
-): Array<{ start: number; end: number; text: string }> {
-  if (!kept.length) return captions;
-  const MIN_HOLE = 0.4; // shortest uncaptioned gap (s) worth filling
-  const PAD = 0.08;     // count a caption as covering a hair beyond its bounds
-  const extra: Array<{ start: number; end: number; text: string }> = [];
+export async function transcribeBuffer(
+  buffer: Buffer,
+  filename: string,
+  type: string,
+  language?: string,
+  /** Voice-activity spans in THIS buffer's own time base. Supplied by the
+   *  browser (which has the PCM). Recovered words are only ever placed inside
+   *  them, so a run of them can never be smeared across a music break. */
+  speech?: Span[],
+  /** Tail of the previous window's transcript, for continuity. */
+  context?: string
+): Promise<TranscriptionResult> {
+  if (buffer.byteLength > MAX_BYTES) {
+    throw new Error(
+      `Audio is ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB, but OpenAI accepts a maximum of 25 MB. ` +
+        `Use a shorter clip or a lower-bitrate file.`
+    );
+  }
+
+  const langCode = toLangCode(language);
+
+  const [timingRes, accurateRes] = await Promise.allSettled([
+    callTimingModel(buffer, filename, type, langCode, context),
+    DUAL
+      ? callAccurateModel(buffer, filename, type, langCode, context)
+      : Promise.resolve(''),
+  ]);
+
+  // A failure here used to vanish into allSettled, leaving the pipeline running
+  // whisper-only while still reporting success. Capture it and hand it back.
+  const accurateError =
+    accurateRes.status === 'rejected'
+      ? String(
+          (accurateRes.reason as any)?.status
+            ? `${ACCURATE_MODEL} HTTP ${(accurateRes.reason as any).status}: ${(accurateRes.reason as any)?.message || ''}`
+            : (accurateRes.reason as any)?.message || accurateRes.reason
+        ).slice(0, 300)
+      : undefined;
+  if (accurateError) console.error('[transcribe] ACCURATE MODEL FAILED —', accurateError);
+
+  if (timingRes.status === 'rejected') {
+    // No timings at all. If the accurate model worked we can still caption by
+    // spreading its text across the clip; otherwise this is a hard failure.
+    if (accurateRes.status === 'fulfilled' && accurateRes.value) {
+      const words = tokenize(stripHallucinations(accurateRes.value));
+      const approxDur = estimateDurationFromBytes(buffer.byteLength);
+      const aligned = alignWords(words, [], 0, approxDur, speech).words;
+      const caps = sanitizeCaptions(groupIntoCaptions(aligned));
+      return buildResult(caps, language || 'unknown', approxDur, {
+        source: 'accurate-only', whisperWords: 0, accurateWords: words.length,
+        anchoredRatio: 0, recoveredWords: 0, accurateOk: true,
+      });
+    }
+    throw timingRes.reason instanceof Error ? timingRes.reason : new Error(String(timingRes.reason));
+  }
+
+  const r = timingRes.value;
+  const duration = r.duration || 0;
+  const { kept, hard } = cleanSegments(r.segments);
+
+  const inHard = (t: number) => hard.some((s) => t >= s.start - 0.05 && t <= s.end + 0.05);
+  const timedWords: TimedWord[] = (r.words || [])
+    .map((w) => ({ text: (w.word || '').trim(), start: w.start, end: w.end }))
+    .filter((w) => w.text && isFinite(w.start) && isFinite(w.end))
+    .filter((w) => !hard.length || !inHard((w.start + w.end) / 2));
+
+  const accurateText =
+    accurateRes.status === 'fulfilled' ? stripHallucinations(accurateRes.value || '') : '';
+  const accurateWords = tokenize(accurateText).filter((w) => normToken(w));
+
+  let alignedWords: AlignedWord[];
+  let source: TranscriptionResult['meta']['source'];
+  let anchoredRatio = 0;
+  let recoveredWords = 0;
+
+  if (accurateWords.length) {
+    const res = alignWords(accurateWords, timedWords, 0, duration || undefined, speech);
+    alignedWords = res.words;
+    anchoredRatio = res.anchoredRatio;
+    source = timedWords.length ? 'aligned' : 'accurate-only';
+    // Step 3 — whisper heard it, the accurate model didn't, nothing covers it.
+    if (res.orphans.length) {
+      recoveredWords += res.orphans.length;
+      alignedWords = alignedWords
+        .concat(res.orphans.map((w) => ({ text: w.text, start: w.start, end: w.end, anchored: true })))
+        .sort((a, b) => a.start - b.start);
+    }
+  } else {
+    alignedWords = timedWords.map((w) => ({ text: w.text, start: w.start, end: w.end, anchored: true }));
+    anchoredRatio = alignedWords.length ? 1 : 0;
+    source = 'whisper-only';
+  }
+
+  // Step 4 — words present in whisper's SEGMENT text but missing from the track.
+  const segRecovered = recoverFromSegments(alignedWords, kept, speech);
+  if (segRecovered.length) {
+    recoveredWords += segRecovered.length;
+    alignedWords = alignedWords.concat(segRecovered).sort((a, b) => a.start - b.start);
+  }
+
+  // If everything failed, fall back to splitting the plain transcript text.
+  if (!alignedWords.length) {
+    const fallbackText = accurateText || (r.text || '').trim();
+    const words = tokenize(fallbackText);
+    if (words.length) {
+      alignedWords = alignWords(words, [], 0, duration || estimateDurationFromBytes(buffer.byteLength), speech).words;
+      source = 'accurate-only';
+    }
+  }
+
+  const caps = sanitizeCaptions(groupIntoCaptions(alignedWords));
+
+  return buildResult(caps, r.language || language || 'unknown', duration, {
+    source,
+    whisperWords: timedWords.length,
+    accurateWords: accurateWords.length,
+    anchoredRatio,
+    recoveredWords,
+    accurateOk: !accurateError && (!DUAL || accurateWords.length > 0),
+    ...(accurateError ? { accurateError } : {}),
+  });
+}
+
+function buildResult(
+  caps: Caption[],
+  language: string,
+  duration: number,
+  meta: TranscriptionResult['meta']
+): TranscriptionResult {
+  return {
+    language,
+    duration: duration || (caps.length ? caps[caps.length - 1].end : 0),
+    text: caps.map((c) => c.text).join(' '),
+    segments: caps.map((c, i) => ({ id: i, start: c.start, end: c.end, text: c.text, a: !!c.anchored })),
+    meta,
+  };
+}
+
+/** ~64 kbps mono MP3 → seconds. Only used when the timing model gave us nothing. */
+function estimateDurationFromBytes(bytes: number): number {
+  return Math.max(1, bytes / (64_000 / 8));
+}
+
+/**
+ * whisper sometimes reports a word in a segment's TEXT but omits it from the
+ * word-timestamp list (typical for quiet or fast speech). Those words used to
+ * disappear entirely. Here we do a multiset difference per segment and drop the
+ * missing words into the parts of that segment nothing covers yet.
+ */
+function recoverFromSegments(words: AlignedWord[], kept: SegSpan[], speech?: Span[]): AlignedWord[] {
+  if (!kept.length) return [];
+  const extra: AlignedWord[] = [];
+  const MIN_HOLE = 0.35;
+  const PAD = 0.06;
 
   for (const s of kept) {
-    const segDur = s.end - s.start;
-    if (segDur < 0.12) continue;
-    const words = s.text.split(/\s+/).filter(Boolean);
-    if (!words.length) continue;
+    if (s.end - s.start < 0.15) continue;
+    const segWords = tokenize(s.text);
+    if (!segWords.length) continue;
 
-    // Captions overlapping this segment, clipped to it and padded a touch.
-    const overlapping = captions
-      .filter((c) => c.end > s.start && c.start < s.end)
-      .map((c) => ({
-        start: Math.max(s.start, c.start - PAD),
-        end: Math.min(s.end, c.end + PAD),
-        text: c.text,
-      }))
+    const inside = words
+      .filter((w) => w.end > s.start && w.start < s.end)
+      .map((w) => ({ start: Math.max(s.start, w.start - PAD), end: Math.min(s.end, w.end + PAD), text: w.text }))
       .sort((a, b) => a.start - b.start);
 
-    // Walk left→right collecting the gaps between covered spans.
-    const holes: Array<{ start: number; end: number }> = [];
-    let cursor = s.start;
-    for (const c of overlapping) {
-      if (c.start > cursor + MIN_HOLE) holes.push({ start: cursor, end: c.start });
-      cursor = Math.max(cursor, c.end);
-    }
-    if (s.end > cursor + MIN_HOLE) holes.push({ start: cursor, end: s.end });
-    if (!holes.length) continue; // speech already captioned across its whole span
-
-    // Multiset difference: which of the segment's words aren't captioned yet?
+    // Which of the segment's own words are not on screen anywhere in its span?
     const have = new Map<string, number>();
-    for (const c of overlapping)
-      for (const w of c.text.split(/\s+/)) {
-        const n = normWord(w);
-        if (n) have.set(n, (have.get(n) || 0) + 1);
-      }
-    const missing: string[] = [];
-    for (const w of words) {
-      const n = normWord(w);
-      const c = have.get(n) || 0;
-      if (n && c > 0) have.set(n, c - 1); // this word is already on screen — consume it
-      else missing.push(w);               // audible but uncaptioned
+    for (const w of inside) {
+      const n = normToken(w.text);
+      if (n) have.set(n, (have.get(n) || 0) + 1);
     }
-    if (!missing.length) continue; // the hole is a genuine pause, not dropped speech
+    const missing: string[] = [];
+    for (const w of segWords) {
+      const n = normToken(w);
+      const c = have.get(n) || 0;
+      if (n && c > 0) have.set(n, c - 1);
+      else missing.push(w);
+    }
+    if (!missing.length) continue;
 
-    // Spread the missing words across the holes, weighted by hole length, timing
-    // each chunk within its hole in proportion to its characters.
-    const totalHole = holes.reduce((a, h) => a + (h.end - h.start), 0) || 1;
+    // Where is there room?
+    const holes: Array<[number, number]> = [];
+    let cursor = s.start;
+    for (const w of inside) {
+      if (w.start > cursor + MIN_HOLE) holes.push([cursor, w.start]);
+      cursor = Math.max(cursor, w.end);
+    }
+    if (s.end > cursor + MIN_HOLE) holes.push([cursor, s.end]);
+    if (!holes.length) continue;
+
+    // Spread the missing words across the holes, weighted by hole length. Every
+    // missing word is emitted — the last hole absorbs whatever is left.
+    const totalHole = holes.reduce((a, h) => a + (h[1] - h[0]), 0) || 1;
     let wi = 0;
-    for (let hIdx = 0; hIdx < holes.length && wi < missing.length; hIdx++) {
-      const h = holes[hIdx];
-      const target =
-        hIdx === holes.length - 1
-          ? missing.length - wi
-          : Math.max(1, Math.round((missing.length * (h.end - h.start)) / totalHole));
-      const slice = missing.slice(wi, wi + target);
+    for (let h = 0; h < holes.length && wi < missing.length; h++) {
+      const isLast = h === holes.length - 1;
+      const take = isLast
+        ? missing.length - wi
+        : Math.max(1, Math.round((missing.length * (holes[h][1] - holes[h][0])) / totalHole));
+      const slice = missing.slice(wi, wi + take);
       wi += slice.length;
       if (!slice.length) continue;
-      const hDur = h.end - h.start;
-      const totalChars = slice.reduce((a, w) => a + w.length, 0) || 1;
-      let t = h.start;
-      for (let i = 0; i < slice.length; i += maxWords) {
-        const chunk = slice.slice(i, i + maxWords);
-        const chars = chunk.reduce((a, w) => a + w.length, 0);
-        const sl = (chars / totalChars) * hDur;
-        extra.push({ start: t, end: Math.min(h.end, t + sl), text: chunk.join(' ') });
-        t += sl;
+      const [a, b] = holes[h];
+      // Lay them over the parts of the hole that actually contain a voice, so a
+      // recovered run is never stretched across a pause or a music break.
+      for (const w of spreadWordsOverSpan(slice, a, b, speech)) {
+        extra.push({ text: w.text, start: w.start, end: Math.max(w.start + 0.08, w.end), anchored: false });
       }
     }
   }
-
-  if (!extra.length) return captions;
-  return [...captions, ...extra].sort((a, b) => a.start - b.start);
+  return extra;
 }
 
-function splitSegments(
-  segs: Array<{ start: number; end: number; text: string }>,
-  maxChars = 32
-): Array<{ start: number; end: number; text: string }> {
-  const out: Array<{ start: number; end: number; text: string }> = [];
-  for (const s of segs) {
-    const dur = Math.max(0.2, s.end - s.start);
-    const text = s.text.trim();
-    if (text.length <= maxChars) { out.push(s); continue; }
-
-    // Greedy word-wrap into <= maxChars chunks.
-    const words = text.split(/\s+/);
-    const chunks: string[] = [];
-    let line = '';
-    for (const w of words) {
-      const test = line ? `${line} ${w}` : w;
-      if (test.length > maxChars && line) { chunks.push(line); line = w; }
-      else line = test;
-    }
-    if (line) chunks.push(line);
-
-    const totalChars = chunks.reduce((a, c) => a + c.length, 0) || 1;
-    let t = s.start;
-    for (const c of chunks) {
-      const slice = (c.length / totalChars) * dur;
-      out.push({ start: t, end: Math.min(s.end, t + slice), text: c });
-      t += slice;
-    }
-  }
-  return out;
-}
+/* ── Export helpers ──────────────────────────────────────────────────────── */
 
 /** Convert transcription segments to an SRT string. */
 export function segmentsToSrt(segments: TranscriptSegment[]): string {
@@ -388,7 +520,6 @@ export function segmentsToSrt(segments: TranscriptSegment[]): string {
     const pad = (n: number, w = 2) => String(n).padStart(w, '0');
     return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
   };
-
   return segments
     .map((seg, i) => `${i + 1}\n${fmt(seg.start)} --> ${fmt(seg.end)}\n${seg.text}\n`)
     .join('\n');
