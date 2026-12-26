@@ -1,35 +1,34 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
-import { Plus, Minus, Mail } from 'lucide-react';
-import { FAQ_ITEMS } from '@/lib/landingDefaults';
+import { ChevronDown } from 'lucide-react';
+import { FAQ_ITEMS, SOCIAL_LINKS, SUPPORT_EMAIL, SUPPORT_WHATSAPP } from '@/lib/landingDefaults';
 import Logo from '@/components/Logo';
+import { useAuth } from '@/context/AuthContext';
 
 export function FAQ() {
-  const [open, setOpen] = useState<number | null>(null);
+  const [open, setOpen] = useState<number | null>(0);
   return (
-    <section className="py-20">
-      <div className="container-page">
-        <h2 className="mb-12 text-center text-4xl font-bold tracking-tight md:text-5xl">
-          Frequently Asked <span className="gradient-text">Questions</span>
-        </h2>
-        <div className="surface divide-y" style={{ borderColor: 'var(--border)' }}>
-          {FAQ_ITEMS.map((item, i) => {
-            const isOpen = open === i;
+    <section id="faq" className="lp-section !pt-0">
+      <div className="lp-wrap grid gap-10 lg:grid-cols-[5fr_7fr] lg:gap-16">
+        <div>
+          <h2 className="lp-h2">Questions, answered</h2>
+          <p className="lp-lead mt-4">Something else? Write to <a href={`mailto:${SUPPORT_EMAIL}`} className="underline underline-offset-4" style={{ color: 'var(--text)' }}>{SUPPORT_EMAIL}</a></p>
+        </div>
+        <div className="border-t" style={{ borderColor: 'var(--lp-line)' }}>
+          {FAQ_ITEMS.map((it, i) => {
+            const on = open === i;
             return (
-              <div key={i} style={{ borderColor: 'var(--border)' }} className="divide-y">
-                <button
-                  onClick={() => setOpen(isOpen ? null : i)}
-                  className="flex w-full items-center justify-between px-6 py-5 text-left"
-                >
-                  <span className="font-semibold">{item.q}</span>
-                  <span className="text-accent">{isOpen ? <Minus size={20} /> : <Plus size={20} />}</span>
-                </button>
-                {isOpen && (
-                  <div className="px-6 pb-5 text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                    {item.a}
-                  </div>
-                )}
+              <div key={it.q} className="border-b" style={{ borderColor: 'var(--lp-line)' }}>
+                <h3>
+                  <button type="button" id={`q${i}`} aria-expanded={on} aria-controls={`a${i}`} onClick={() => setOpen(on ? null : i)} className="flex w-full items-center justify-between gap-6 py-5 text-left text-lg font-semibold">
+                    {it.q}<ChevronDown size={20} className="shrink-0 transition-transform duration-200" style={{ transform: on ? 'rotate(180deg)' : 'none', color: 'var(--text-muted)' }} />
+                  </button>
+                </h3>
+                <div id={`a${i}`} role="region" aria-labelledby={`q${i}`} className="grid transition-[grid-template-rows] duration-200 motion-reduce:transition-none" style={{ gridTemplateRows: on ? '1fr' : '0fr' }}>
+                  <div className="overflow-hidden" style={{ visibility: on ? 'visible' : 'hidden' }}><p className="max-w-[62ch] pb-6 text-lg leading-relaxed" style={{ color: 'var(--text-muted)' }}>{it.a}</p></div>
+                </div>
               </div>
             );
           })}
@@ -39,53 +38,31 @@ export function FAQ() {
   );
 }
 
-// Edit these in one place. Externals open in a new tab; internal legal pages
-// stay in-app. TODO(admin): swap the socials + email for your real handles.
-const FOOTER = {
-  supportEmail: 'support@captionist.app',
-  instagram: 'https://instagram.com/yeseditor',
-  linkedin: 'https://linkedin.com/company/yeseditor',
-  terms: '/terms',
-  privacy: '/privacy',
-};
-
 export function Footer() {
-  const external = (href: string, label: string) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      style={{ color: 'var(--text)' }}
-      className="transition hover:opacity-70"
-    >
-      {label}
-    </a>
-  );
-  const internal = (href: string, label: string) => (
-    <a href={href} style={{ color: 'var(--text)' }} className="transition hover:opacity-70">
-      {label}
-    </a>
-  );
-
+  const { user } = useAuth();
+  const cols: Array<[string, Array<[string, string]>]> = [
+    ['Product', [['#languages', 'Languages'], ['#templates', 'Templates'], ['#features', 'Features'], ['#pricing', 'Pricing']]],
+    ['Contact', [[`mailto:${SUPPORT_EMAIL}`, 'Email'], ...(SUPPORT_WHATSAPP ? [[`https://wa.me/${SUPPORT_WHATSAPP}`, 'WhatsApp'] as [string, string]] : []), ...SOCIAL_LINKS.map((s) => [s.href, s.label] as [string, string])]],
+  ];
   return (
-    <footer className="py-20">
-      <div className="container-page">
-        <div className="surface p-10 text-center">
-          <h3 className="text-2xl font-bold">
-            Still have a query? Drop your Questions at our Support <span className="gradient-text">Email</span>
-          </h3>
-          <a href={`mailto:${FOOTER.supportEmail}`} className="btn-primary mx-auto mt-8 w-fit">
-            <Mail size={18} /> Email Us
-          </a>
-          <div className="mx-auto mt-10 grid max-w-md grid-cols-2 gap-y-4 text-left">
-            {internal(FOOTER.terms, 'Terms & Conditions')}
-            {external(FOOTER.instagram, 'Instagram')}
-            {internal(FOOTER.privacy, 'Privacy Policy')}
-            {external(FOOTER.linkedin, 'LinkedIn')}
+    <footer style={{ background: 'var(--lp-stage)' }}>
+      <div className="lp-wrap py-[clamp(4rem,8vw,6.5rem)] text-center">
+        <h2 className="lp-h2 mx-auto max-w-[20ch]">Your next video, captioned before the chai gets cold</h2>
+        <Link href={user ? '/dashboard' : '/sign-in'} className="btn-primary mt-8 !px-7 !py-3.5 text-lg">Caption a video free</Link>
+      </div>
+      <div className="border-t" style={{ borderColor: 'var(--lp-line)' }}>
+        <div className="lp-wrap flex flex-wrap justify-between gap-10 py-12">
+          <div className="max-w-[20rem]"><Logo /><p className="mt-3 leading-relaxed" style={{ color: 'var(--text-muted)' }}>Made by desi creators, for desi creators.</p></div>
+          <div className="flex gap-16 sm:gap-24">
+            {cols.map(([title, links]) => (
+              <nav key={title} aria-label={title}>
+                <p className="font-semibold">{title}</p>
+                <ul className="mt-3 space-y-2">
+                  {links.map(([href, label]) => <li key={label}><a href={href} className="nav-link" {...(href.startsWith('http') ? { target: '_blank', rel: 'noopener noreferrer' } : {})}>{label}</a></li>)}
+                </ul>
+              </nav>
+            ))}
           </div>
-        </div>
-        <div className="mt-8 flex justify-center">
-          <Logo className="!text-xl opacity-60" />
         </div>
       </div>
     </footer>

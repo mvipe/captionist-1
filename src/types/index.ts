@@ -32,6 +32,15 @@ export interface Plan {
     audioCleans: number;
     watermark: boolean;
     aiTranslation: boolean;
+    /** largest export, measured on the short side: 720, 1080 or 2160 (4K) */
+    maxExport: 720 | 1080 | 2160;
+    fps60: boolean;
+    /** transparent ProRes 4444 and green / blue screen captions */
+    alphaExport: boolean;
+    /** captions behind the person */
+    masking: boolean;
+    /** Word and Markdown transcripts (SRT, VTT and TXT are free for everyone) */
+    transcriptDocs: boolean;
   };
   uploadDurationMinutes: number;
   durationLimitText?: string;
@@ -44,13 +53,18 @@ export const PLANS: Plan[] = [
     priceMonthly: 0,
     priceYearly: 0,
     tagline: 'Get started',
-    features: ['All Languages', '5 min transcription', '5 GB storage', 'Basic templates'],
+    features: ['All Languages', '5 min transcription', '5 GB storage', 'Basic templates', 'SRT, VTT & TXT export'],
     limits: {
       storageGB: 5,
       transcriptionMinutes: 5,
       audioCleans: 3,
       watermark: true,
       aiTranslation: false,
+      maxExport: 720,
+      fps60: false,
+      alphaExport: false,
+      masking: false,
+      transcriptDocs: false,
     },
     uploadDurationMinutes: 2,
   },
@@ -60,13 +74,18 @@ export const PLANS: Plan[] = [
     priceMonthly: 670,
     priceYearly: 558,
     tagline: 'Everything in Free, plus',
-    features: ['AI Translation', 'Watermark removal', '60 min transcription', '50 GB storage'],
+    features: ['AI Translation', 'Watermark removal', '60 min transcription', '50 GB storage', '1080p export', 'Word & Markdown transcripts'],
     limits: {
       storageGB: 50,
       transcriptionMinutes: 60,
       audioCleans: 30,
       watermark: false,
       aiTranslation: true,
+      maxExport: 1080,
+      fps60: false,
+      alphaExport: false,
+      masking: false,
+      transcriptDocs: true,
     },
     uploadDurationMinutes: 2,
     durationLimitText: 'Max duration: 2 min',
@@ -78,13 +97,18 @@ export const PLANS: Plan[] = [
     priceYearly: 791,
     popular: true,
     tagline: 'Everything in Editor, plus',
-    features: ['Premium audio cleaning', 'Custom fonts', '200 min transcription', '200 GB storage'],
+    features: ['Premium audio cleaning', 'Custom fonts', '200 min transcription', '200 GB storage', '4K & 60 fps export', 'Transparent & green screen captions', 'Captions behind the person'],
     limits: {
       storageGB: 200,
       transcriptionMinutes: 200,
       audioCleans: 100,
       watermark: false,
       aiTranslation: true,
+      maxExport: 2160,
+      fps60: true,
+      alphaExport: true,
+      masking: true,
+      transcriptDocs: true,
     },
     uploadDurationMinutes: 5,
     durationLimitText: 'Max duration: 5 min',
@@ -102,6 +126,11 @@ export const PLANS: Plan[] = [
       audioCleans: 100000,
       watermark: false,
       aiTranslation: true,
+      maxExport: 2160,
+      fps60: true,
+      alphaExport: true,
+      masking: true,
+      transcriptDocs: true,
     },
     uploadDurationMinutes: 30,
     durationLimitText: 'Max duration: 30 min',
@@ -164,6 +193,11 @@ export interface Project {
   language: string;
   status: 'uploaded' | 'transcribing' | 'ready' | 'failed';
   transcript?: { text: string; segments: any[] };
+  style?: Record<string, any>;
+  wordStyles?: Record<string, any>;
+  /** audio | video */
+  media?: 'audio' | 'video';
+  audioCleaned?: boolean;
   thumbnailUrl?: string;
   durationSeconds?: number;
   createdAt: number;

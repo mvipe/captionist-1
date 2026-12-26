@@ -1,31 +1,12 @@
 'use client';
 
 import Link from 'next/link';
-import { Play, Clock } from 'lucide-react';
+import { useState } from 'react';
+import toast from 'react-hot-toast';
+import { AudioLines, Clock, Play, Trash2 } from 'lucide-react';
+import { authFetch } from '@/lib/authFetch';
 import type { Project } from '@/types';
-
-/** "English", "Hinglish (Roman)" … from whatever the pipeline stored. */
-const LANG_LABEL: Record<string, string> = {
-  en: 'English', english: 'English',
-  hi: 'Hindi', hindi: 'Hindi',
-  'hi-latn': 'Hinglish (Roman)',
-  mr: 'Marathi', marathi: 'Marathi',
-  bn: 'Bengali', bengali: 'Bengali',
-  ta: 'Tamil', tamil: 'Tamil',
-  te: 'Telugu', telugu: 'Telugu',
-  gu: 'Gujarati', gujarati: 'Gujarati',
-  kn: 'Kannada', kannada: 'Kannada',
-  ml: 'Malayalam', malayalam: 'Malayalam',
-  pa: 'Punjabi', punjabi: 'Punjabi',
-  ur: 'Urdu', urdu: 'Urdu',
-  ne: 'Nepali', nepali: 'Nepali',
-};
-
-function langLabel(raw?: string) {
-  const v = (raw || '').toLowerCase().trim();
-  if (!v || v === 'unknown' || v === 'auto') return 'Auto';
-  return LANG_LABEL[v] || raw!.charAt(0).toUpperCase() + raw!.slice(1);
-}
+import { languageLabel } from '@/lib/languages';
 
 /** "Today" / "Yesterday" / "12 Sep" — friendlier than a raw date. */
 function when(ts: number) {
@@ -47,8 +28,17 @@ function duration(sec?: number) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function ProjectCard({ project }: { project: Project }) {
+export function ProjectCard({ project, onDeleted }: { project: Project; onDeleted?: (id: string) => void }) {
   const dur = duration(project.durationSeconds);
+  const [gone, setGone] = useState(false);
+  const remove = async (e: React.MouseEvent) => {
+    e.preventDefault(); e.stopPropagation();
+    if (!window.confirm(`Delete “${project.title}”? The video and its captions are removed for good.`)) return;
+    const r = await authFetch(`/api/projects/${project.id}`, { method: 'DELETE' }).catch(() => null);
+    if (!r?.ok) { toast.error('The project could not be deleted'); return; }
+    setGone(true); onDeleted?.(project.id); toast.success('Project deleted');
+  };
+  if (gone) return null;
 
   return (
     <Link href={`/dashboard/editor/${project.id}`} className="group block">
@@ -58,15 +48,15 @@ export function ProjectCard({ project }: { project: Project }) {
       >
         {project.thumbnailUrl ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={project.thumbnailUrl} alt="" className="h-full w-full object-cover" />
-        ) : project.videoUrl ? (
+          <img src={project.thumbnailUrl} alt="" className="h-full w-full object-contain" />
+        ) : project.videoUrl && project.media !== 'audio' ? (
           <video
             src={project.videoUrl}
             muted
             loop
             playsInline
             preload="metadata"
-            className="h-full w-full object-cover"
+            className="h-full w-full object-contain"
             onMouseEnter={(e) => { (e.currentTarget as HTMLVideoElement).play().catch(() => {}); }}
             onMouseLeave={(e) => {
               const v = e.currentTarget as HTMLVideoElement;
@@ -76,7 +66,7 @@ export function ProjectCard({ project }: { project: Project }) {
           />
         ) : (
           <div className="grid h-full w-full place-items-center">
-            <span className="gradient-text text-4xl font-bold opacity-30">C</span>
+            <AudioLines size={34} style={{ color: 'var(--text-muted)', opacity: 0.5 }} />
           </div>
         )}
 
@@ -89,6 +79,8 @@ export function ProjectCard({ project }: { project: Project }) {
             <Play size={20} className="ml-0.5" />
           </span>
         </div>
+
+        <button type="button" onClick={remove} aria-label={`Delete ${project.title}`} title="Delete" className="absolute right-2 top-2 grid h-8 w-8 place-items-center rounded-lg text-white opacity-0 transition focus-visible:opacity-100 group-hover:opacity-100" style={{ background: 'rgba(0,0,0,.65)' }}><Trash2 size={14} /></button>
 
         {dur && (
           <span
@@ -104,7 +96,7 @@ export function ProjectCard({ project }: { project: Project }) {
         {project.title}
       </p>
       <p className="mt-0.5 truncate text-xs" style={{ color: 'var(--text-muted)' }}>
-        {when(project.createdAt)} · {langLabel(project.language)}
+        {when(project.createdAt)} · {languageLabel(project.language)}
       </p>
     </Link>
   );

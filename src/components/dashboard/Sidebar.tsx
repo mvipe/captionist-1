@@ -11,11 +11,11 @@ import { PLANS } from '@/types';
 
 const NAV = [
   { href: '/dashboard', label: 'Home', icon: Home },
-  { href: '/dashboard/projects', label: 'Recent Projects', icon: Clock },
+  { href: '/dashboard/projects', label: 'Projects', icon: Clock },
   { href: '/dashboard/tutorials', label: 'Tutorials', icon: GraduationCap },
-  { href: '/dashboard/subscription', label: 'Manage Subscription', icon: CreditCard },
-  { href: '/dashboard/plugins', label: 'Manage Plugins', icon: Puzzle },
-  { href: '/dashboard/help', label: 'Help & Support', icon: LifeBuoy },
+  { href: '/dashboard/subscription', label: 'Plan and billing', icon: CreditCard },
+  { href: '/dashboard/plugins', label: 'Use with other editors', icon: Puzzle },
+  { href: '/dashboard/help', label: 'Help and support', icon: LifeBuoy },
 ];
 
 export default function Sidebar() {
@@ -31,7 +31,7 @@ export default function Sidebar() {
 
   return (
     <aside
-      className="surface m-3 flex w-[260px] shrink-0 flex-col overflow-hidden p-0"
+      className="m-3 flex rounded-2xl border border-[var(--border)] bg-[var(--card)] w-[260px] shrink-0 flex-col overflow-hidden p-0"
       style={{ height: 'calc(100vh - 24px)', position: 'sticky', top: 12 }}
     >
       {/* Brand */}
@@ -41,9 +41,6 @@ export default function Sidebar() {
 
       {/* Nav */}
       <nav className="editor-scroll mt-3 flex-1 overflow-y-auto px-3 pb-2">
-        <p className="px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-          Workspace
-        </p>
         <div className="space-y-0.5">
           {NAV.map((item) => (
             <NavItem key={item.href} {...item} active={pathname === item.href} />
@@ -55,19 +52,10 @@ export default function Sidebar() {
       </nav>
 
       {/* Plan + usage */}
-      <div className="border-t p-3" style={{ borderColor: 'var(--border)' }}>
-        <div
-          className="rounded-2xl p-4"
-          style={{ background: 'var(--bg-soft)', border: '1px solid var(--border)' }}
-        >
+      <div className="border-t p-5" style={{ borderColor: 'var(--border)' }}>
+        <div>
           <div className="mb-3.5 flex items-center justify-between gap-2">
-            <span className="truncate text-sm font-bold">{plan.name}</span>
-            <span
-              className="shrink-0 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide"
-              style={{ background: 'color-mix(in srgb, var(--accent) 16%, transparent)', color: 'var(--accent)' }}
-            >
-              Monthly
-            </span>
+            <span className="truncate text-sm font-bold">{plan.id === 'free' ? 'Free plan' : plan.name}</span>
           </div>
 
           <Meter
@@ -77,12 +65,12 @@ export default function Sidebar() {
           />
           <Meter
             label="Transcription"
-            value={`${transcriptionLeft.toFixed(1)} mins left`}
+            value={plan.limits.transcriptionMinutes >= 100000 ? 'Unlimited' : `${transcriptionLeft.toFixed(1)} min left`}
             pct={(transcriptionUsedMin / plan.limits.transcriptionMinutes) * 100}
           />
           <Meter
-            label="Audio Clean"
-            value={`${cleansUsed} / ${plan.limits.audioCleans}`}
+            label="Audio cleaning"
+            value={plan.limits.audioCleans >= 100000 ? 'Unlimited' : `${cleansUsed} / ${plan.limits.audioCleans}`}
             pct={(cleansUsed / plan.limits.audioCleans) * 100}
             last
           />
@@ -91,7 +79,7 @@ export default function Sidebar() {
             onClick={() => router.push('/dashboard/subscription')}
             className="btn-primary mt-4 w-full !rounded-xl !px-4 !py-2.5 text-sm"
           >
-            <Sparkles size={15} /> Upgrade Now
+            <Sparkles size={15} /> {plan.id === 'studio' ? 'Manage plan' : 'Upgrade'}
           </button>
         </div>
       </div>
@@ -105,7 +93,7 @@ function NavItem({
   return (
     <Link
       href={href}
-      className="group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition"
+      className="group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-medium transition"
       style={
         active
           ? { background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)' }
@@ -131,14 +119,14 @@ function Meter({
   const color = p >= 90 ? '#ef4444' : p >= 70 ? '#f5b74f' : 'var(--accent)';
   return (
     <div className={last ? '' : 'mb-3'}>
-      <div className="flex items-center justify-between gap-2 text-[11px]">
+      <div className="flex items-center justify-between gap-2 text-xs">
         <span className="font-semibold" style={{ color: 'var(--text)' }}>{label}</span>
-        <span className="truncate font-medium" style={{ color }}>{value}</span>
+        <span className="truncate font-medium" style={{ color: p >= 70 ? color : 'var(--text-muted)' }}>{value}</span>
       </div>
       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--border)' }}>
         <div
           className="h-full rounded-full transition-all duration-500"
-          style={{ width: `${Math.max(2, p)}%`, background: color }}
+          style={{ width: `${p > 0 ? Math.max(2, p) : 0}%`, background: color }}
         />
       </div>
     </div>

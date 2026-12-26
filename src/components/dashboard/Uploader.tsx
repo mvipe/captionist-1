@@ -1,194 +1,177 @@
 'use client';
 
-import { useRef, useState } from 'react';
-import { ImagePlus, Loader2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, FileAudio, FileVideo, ImagePlus, Loader2, X } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { ref as storageRef, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
+import { ref as storageRef, uploadBytes, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { storage, auth } from '@/lib/firebaseClient';
 import { v4 as uuid } from 'uuid';
 import { useRouter } from 'next/navigation';
+import { useAuth } from '@/context/AuthContext';
+import { PLANS } from '@/types';
+import { authFetch } from '@/lib/authFetch';
 import { transcribeVideo } from '@/lib/transcribeClient';
+import { contentTypeOf, mediaDuration, mediaKind, MEDIA_ACCEPT, thumbnail } from '@/lib/mediaFile';
+import LanguagePicker, { lastLanguage, lastWords, rememberLanguage, rememberWords, toKeyterms, WordsField } from '@/components/LanguagePicker';
 
-const MAX_FILE = 1e9; // 1 GB — audio is extracted client-side, so video size no longer hits the 25 MB cap
+const MAX_FILE = 1e9;
+
+interface Item { id: string; file: File; kind: 'video' | 'audio'; duration: number; state: 'ready' | 'working' | 'done' | 'failed'; note: string; pct: number; projectId?: string }
 
 export default function Uploader({ onDone }: { onDone?: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
-  const [file, setFile] = useState<File | null>(null);
-  // Language is now a real choice. Auto-detect mis-fires on Indian-accented
-  // English (whisper guesses Hindi and transliterates it into Devanagari), so
-  // the picker is back — and it defaults to English, the safe majority case.
-  const [language, setLanguage] = useState('en');
+  const { user, refresh } = useAuth();
+  const plan = PLANS.find((p) => p.id === (user?.plan || 'free')) || PLANS[0];
+  const [items, setItems] = useState<Item[]>([]);
+  const [language, setLanguage] = useState('hi-latn');
+  const [words, setWords] = useState('');
+  const [manual, setManual] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [phase, setPhase] = useState('');
-  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [over, setOver] = useState(false);
 
-  const pick = (f: File | null) => {
-    if (!f) return;
-    if (f.size > MAX_FILE) return toast.error('Max file size is 1GB');
-    if (!/(mp4|mov|quicktime)/i.test(f.type)) return toast.error('Only MP4 / MOV supported');
-    setFile(f);
+  useEffect(() => { setLanguage(lastLanguage()); setWords(lastWords()); }, []);
+  // Closing the tab mid-upload loses the work; ask first.
+  useEffect(() => {
+    if (!busy) return;
+    const h = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', h);
+    return () => window.removeEventListener('beforeunload', h);
+  }, [busy]);
+
+  const patch = (id: string, p: Partial<Item>) => setItems((all) => all.map((x) => (x.id === id ? { ...x, ...p } : x)));
+
+  const add = async (list: FileList | File[] | null) => {
+    const next: Item[] = [];
+    for (const file of Array.from(list || [])) {
+      const kind = mediaKind(file);
+      if (!kind) { toast.error(`${file.name}: use MP4, MOV, WebM, MP3, WAV or M4A`); continue; }
+      if (file.size > MAX_FILE) { toast.error(`${file.name} is over 1 GB`); continue; }
+      const duration = await mediaDuration(file);
+      if (duration > plan.uploadDurationMinutes * 60 + 1) {
+        toast.error(`${file.name} is ${Math.ceil(duration / 60)} min long. The ${plan.name} plan allows ${plan.uploadDurationMinutes} min per video.`, { duration: 6000 });
+        continue;
+      }
+      next.push({ id: uuid(), file, kind, duration, state: 'ready', note: '', pct: 0 });
+    }
+    if (plan.id === 'free' && items.length + next.length > 1) {
+      toast('Uploading several videos at once is included in paid plans.', { icon: 'ℹ️' });
+      setItems((all) => [...all, ...next].slice(0, 1));
+    } else setItems((all) => [...all, ...next]);
+    if (inputRef.current) inputRef.current.value = '';
   };
 
-  const authHeaders = async () => ({
-    Authorization: `Bearer ${await auth.currentUser!.getIdToken()}`,
-    'Content-Type': 'application/json',
-  });
+  const processOne = async (it: Item): Promise<string> => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) throw new Error('Please sign in again.');
+    const base = `captionist/${uid}/${uuid()}`;
+    patch(it.id, { state: 'working', note: 'Starting…', pct: 0 });
 
-  const parseJson = async (res: Response) => {
-    const raw = await res.text();
-    try { return raw ? JSON.parse(raw) : {}; }
-    catch { return { error: raw?.slice(0, 200) || `Request failed (${res.status})` }; }
+    // The upload runs in the background while the captions are being made.
+    const vref = storageRef(storage, `${base}-${it.file.name.replace(/[^\w.\- ]+/g, '_')}`);
+    const task = uploadBytesResumable(vref, it.file, { contentType: contentTypeOf(it.file) });
+    const uploaded = new Promise<string>((ok, bad) => task.on('state_changed',
+      (s) => patch(it.id, { pct: Math.round((s.bytesTransferred / s.totalBytes) * 100) }), bad, () => getDownloadURL(vref).then(ok, bad)));
+    uploaded.catch(() => {});
+
+    try {
+      let segments: any[] = [], lang = language, duration = it.duration;
+      if (!manual) {
+        try {
+          const r = await transcribeVideo(it.file, language, { keyterms: toKeyterms(words), maxSeconds: plan.uploadDurationMinutes * 60, onProgress: (note) => patch(it.id, { note }) });
+          segments = r.segments; lang = r.language; duration = r.duration;
+        } catch (e: any) {
+          if (e?.code !== 'DECODE' || it.file.size > 24 * 1024 * 1024) throw e;
+          patch(it.id, { note: 'Uploading…' });
+          const videoUrl = await uploaded;
+          patch(it.id, { note: 'Transcribing…' });
+          const res = await authFetch('/api/transcribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ videoUrl, language, keyterms: toKeyterms(words) }) });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(d.error || 'Transcription failed');
+          segments = d.segments; lang = d.language; duration = d.duration || duration;
+        }
+      }
+      patch(it.id, { note: 'Finishing upload…' });
+      const [videoUrl, thumb] = await Promise.all([uploaded, it.kind === 'video' ? thumbnail(it.file) : null]);
+      let thumbnailUrl: string | undefined;
+      if (thumb) { const tref = storageRef(storage, `${base}-thumb.jpg`); thumbnailUrl = await uploadBytes(tref, thumb, { contentType: 'image/jpeg' }).then(() => getDownloadURL(tref)).catch(() => undefined); }
+      const res = await authFetch('/api/projects', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: it.file.name.replace(/\.[^.]+$/, ''), videoUrl, thumbnailUrl, language: lang, segments, durationSeconds: duration, media: it.kind, sizeBytes: it.file.size }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || 'Could not create the project');
+      return d.project.id as string;
+    } catch (e) { try { task.cancel(); } catch { /* already finished */ } throw e; }
   };
 
   const start = async () => {
-    if (!file) return;
+    const todo = items.filter((i) => i.state === 'ready' || i.state === 'failed');
+    if (!todo.length) return;
+    rememberLanguage(language); rememberWords(words);
     setBusy(true);
-    let uploadTask: ReturnType<typeof uploadBytesResumable> | null = null;
-    try {
-      const uid = auth.currentUser?.uid;
-      if (!uid) throw new Error('Not signed in');
-      const base = `captionist/${uid}/${uuid()}`;
-
-      /* 1) Start the video upload IMMEDIATELY (background) — runs in parallel
-            with audio extraction + transcription. */
-      const vref = storageRef(storage, `${base}-${file.name}`);
-      uploadTask = uploadBytesResumable(vref, file);
-      const task = uploadTask;
-      const videoUrlPromise = new Promise<string>((resolve, reject) => {
-        task.on('state_changed',
-          (s) => setUploadPct(Math.round((s.bytesTransferred / s.totalBytes) * 100)),
-          reject,
-          () => { setUploadPct(100); getDownloadURL(vref).then(resolve, reject); });
-      });
-      videoUrlPromise.catch(() => {}); // handled where awaited
-
-      /* 2+3) Extract audio + transcribe (dual-model chunks + coverage recovery)
-              via the shared module. If in-browser decoding fails on a SMALL file
-              (odd codec), fall back to the server-side path. */
-      let allSegments, detectedLang: string, totalAudioDur: number;
-      let coveragePct = 100;
-      let syncPct = 100;
-      let accurateOk = true;
-      try {
-        const r = await transcribeVideo(file, base, language, setPhase);
-        allSegments = r.segments; detectedLang = r.language; totalAudioDur = r.duration;
-        coveragePct = Math.round((r.coverage?.ratio ?? 1) * 100);
-        syncPct = Math.round((r.coverage?.anchoredRatio ?? 1) * 100);
-        accurateOk = r.coverage?.accurateOk !== false;
-      } catch (err) {
-        console.warn('[uploader] client transcription failed:', err);
-        if (file.size > 24 * 1024 * 1024) {
-          task.cancel();
-          throw new Error('Could not decode this video\'s audio in the browser — the file may be too large for this device\'s memory, or may use an unsupported codec. Try desktop Chrome, or a standard H.264/AAC MP4.');
-        }
-        // Legacy small-file path: server downloads the video itself and creates the project.
-        setPhase('Uploading…');
-        const videoUrl = await videoUrlPromise;
-        setPhase('Transcribing…');
-        const res = await fetch('/api/transcribe', {
-          method: 'POST', headers: await authHeaders(),
-          body: JSON.stringify({ videoUrl, language, title: file.name }),
-        });
-        const data = await parseJson(res);
-        if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
-        toast.success('Captions ready!');
-        setFile(null); onDone?.();
-        router.push(`/dashboard/editor/${data.project.id}`);
-        return;
-      }
-      /* 4) Wait for the video upload to complete, then create the project */
-      setPhase('Finishing upload…');
-      const videoUrl = await videoUrlPromise;
-      setPhase('Finishing…');
-      const res = await fetch('/api/projects', {
-        method: 'POST', headers: await authHeaders(),
-        body: JSON.stringify({
-          title: file.name, videoUrl, language: detectedLang,
-          transcript: { segments: allSegments }, durationSeconds: totalAudioDur,
-        }),
-      });
-      const data = await parseJson(res);
-      if (!res.ok) throw new Error(data.error || `Create failed (${res.status})`);
-
-      // A dead accurate model used to be invisible — it must never be again.
-      if (!accurateOk) {
-        toast.error('Accuracy model unavailable — captions came from whisper only and will be worse. Check the console.', { duration: 8000 });
-      }
-      toast.success(
-        coveragePct >= 99 && syncPct >= 90
-          ? 'Captions ready — every voice line captioned, timing measured'
-          : `Captions ready — ${coveragePct}% of speech captioned${syncPct < 90 ? `, timing measured on ${syncPct}%` : ''}`
-      );
-      setFile(null); onDone?.();
-      router.push(`/dashboard/editor/${data.project.id}`);
-    } catch (e: any) {
-      try { uploadTask?.cancel(); } catch {}
-      toast.error(e?.message || 'Failed to process');
-    } finally {
-      setBusy(false); setPhase(''); setUploadPct(null);
+    let lastId = '', ok = 0;
+    for (const it of todo) {
+      try { lastId = await processOne(it); ok++; patch(it.id, { state: 'done', note: 'Ready', projectId: lastId }); }
+      catch (e: any) { patch(it.id, { state: 'failed', note: e?.message || 'Failed' }); }
     }
+    setBusy(false); refresh?.(); onDone?.();
+    if (todo.length === 1 && ok === 1) { router.push(`/dashboard/editor/${lastId}`); return; }
+    if (ok) toast.success(`${ok} video${ok === 1 ? '' : 's'} captioned`);
   };
 
-  return (
-    <div className="surface p-6" style={{ background: 'var(--bg-soft)' }}>
-      <input ref={inputRef} type="file" accept="video/mp4,video/quicktime" className="hidden" onChange={(e) => pick(e.target.files?.[0] || null)} />
+  const left = Math.max(0, plan.limits.transcriptionMinutes - (user?.usage?.transcriptionSecondsUsed || 0) / 60);
+  const pending = items.filter((i) => i.state === 'ready' || i.state === 'failed').length;
 
-      {!file ? (
-        <button
-          onClick={() => inputRef.current?.click()}
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => { e.preventDefault(); pick(e.dataTransfer.files?.[0] || null); }}
-          className="dropzone grid w-full place-items-center rounded-2xl border border-dashed py-16"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          <ImagePlus size={40} style={{ color: 'var(--text-muted)' }} />
-          <p className="mt-4 font-medium">Drop your video here or click to upload</p>
-          <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>Up to 1 GB — audio is extracted automatically</p>
-          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>Supports: MP4, MOV · Hindi videos can be captioned in Roman script</p>
-        </button>
-      ) : (
-        <div>
-          <div className="flex items-center justify-between rounded-xl border px-4 py-3" style={{ borderColor: 'var(--border)' }}>
-            <span className="truncate text-sm">{file.name}</span>
-            <button onClick={() => setFile(null)} disabled={busy}><X size={18} /></button>
-          </div>
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <label className="flex items-center gap-2.5 text-sm font-medium" style={{ color: 'var(--text-muted)' }}>
-              Language
-              <select
-                value={language}
-                onChange={(e) => setLanguage(e.target.value)}
-                disabled={busy}
-                className="select"
-              >
-                <optgroup label="Most used">
-                  <option value="en">English</option>
-                  <option value="hi-latn">Hinglish — Roman script (aaj ka video)</option>
-                  <option value="hi">Hindi — Devanagari (आज का वीडियो)</option>
-                </optgroup>
-                <optgroup label="Other languages">
-                  <option value="mr">Marathi</option>
-                  <option value="bn">Bengali</option>
-                  <option value="ta">Tamil</option>
-                  <option value="te">Telugu</option>
-                  <option value="gu">Gujarati</option>
-                  <option value="kn">Kannada</option>
-                  <option value="ml">Malayalam</option>
-                  <option value="pa">Punjabi</option>
-                  <option value="ur">Urdu</option>
-                  <option value="ne">Nepali</option>
-                </optgroup>
-                <optgroup label="Not sure">
-                  <option value="auto">Auto-detect</option>
-                </optgroup>
-              </select>
-            </label>
-            <button onClick={start} disabled={busy} className="btn-primary">
-              {busy ? (<><Loader2 className="animate-spin" size={18} /> {phase}{uploadPct !== null && uploadPct < 100 ? ` · video ${uploadPct}%` : ''}</>) : 'Generate Captions'}
-            </button>
-          </div>
-        </div>
+  return (
+    <div className={items.length ? 'surface p-4 sm:p-6' : ''} style={items.length ? { background: 'var(--bg-soft)' } : undefined}>
+      <input ref={inputRef} type="file" multiple accept={MEDIA_ACCEPT} className="hidden" onChange={(e) => add(e.target.files)} />
+      <button type="button" disabled={busy} onClick={() => inputRef.current?.click()}
+        onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
+        onDrop={(e) => { e.preventDefault(); setOver(false); if (!busy) add(e.dataTransfer.files); }}
+        className={`dropzone grid w-full place-items-center rounded-2xl border border-dashed px-4 text-center disabled:opacity-60 ${items.length ? 'py-6' : 'py-12 sm:py-16'}`}
+        style={{ borderColor: over ? 'var(--accent)' : 'color-mix(in srgb, var(--text-muted) 45%, transparent)', background: over ? 'color-mix(in srgb, var(--accent) 10%, transparent)' : 'var(--bg-soft)' }}>
+        {!items.length && <span className="grid h-14 w-14 place-items-center rounded-2xl text-white" style={{ background: 'var(--accent)' }}><ImagePlus size={26} /></span>}
+        <span className={items.length ? 'text-sm font-semibold' : 'mt-5 text-xl font-semibold'}>{items.length ? 'Add more files' : 'Drop your videos here, or click to choose'}</span>
+        {!items.length && <span className="mt-1.5 text-[15px]" style={{ color: 'var(--text-muted)' }}>MP4, MOV, WebM, MP3, WAV or M4A. Up to 1 GB and {plan.uploadDurationMinutes} min each.</span>}
+      </button>
+
+      {items.length > 0 && (
+        <>
+          <ul className="mt-4 space-y-2">
+            {items.map((it) => (
+              <li key={it.id} className="flex items-center gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: 'var(--border)' }}>
+                {it.kind === 'audio' ? <FileAudio size={18} style={{ color: 'var(--accent)' }} /> : <FileVideo size={18} style={{ color: 'var(--accent)' }} />}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">{it.file.name}</p>
+                  {it.state !== 'ready' && (
+                    <p className="text-xs" style={{ color: it.state === 'failed' ? '#ef4444' : 'var(--text-muted)' }} role={it.state === 'failed' ? 'alert' : undefined}>
+                      {it.note}{it.state === 'working' && it.pct < 100 ? ` · uploading ${it.pct}%` : ''}
+                    </p>
+                  )}
+                </div>
+                {it.state === 'working' && <Loader2 size={16} className="animate-spin" style={{ color: 'var(--accent)' }} />}
+                {it.state === 'failed' && <AlertCircle size={16} style={{ color: '#ef4444' }} />}
+                {it.state === 'done' && <><CheckCircle2 size={16} style={{ color: '#22c55e' }} /><button className="text-xs font-semibold" style={{ color: 'var(--accent)' }} onClick={() => router.push(`/dashboard/editor/${it.projectId}`)}>Open</button></>}
+                {it.state !== 'working' && !busy && <button aria-label={`Remove ${it.file.name}`} onClick={() => setItems((a) => a.filter((x) => x.id !== it.id))}><X size={16} style={{ color: 'var(--text-muted)' }} /></button>}
+              </li>
+            ))}
+          </ul>
+          {pending > 0 && (
+            <div className="mt-5 space-y-4">
+              {!manual && <><LanguagePicker value={language} onChange={setLanguage} disabled={busy} /><WordsField value={words} onChange={setWords} disabled={busy} /></>}
+              <div className="flex flex-wrap items-center gap-4">
+                <button onClick={start} disabled={busy} className="btn-primary">
+                  {busy ? <><Loader2 className="animate-spin" size={18} /> Working…</> : manual ? 'Create without captions' : pending > 1 ? `Caption ${pending} videos` : 'Generate captions'}
+                </button>
+                <label className="flex cursor-pointer items-center gap-2 text-sm" style={{ color: 'var(--text-muted)' }}>
+                  <input type="checkbox" checked={manual} disabled={busy} onChange={(e) => setManual(e.target.checked)} /> I will add captions myself
+                </label>
+                {!manual && plan.id !== 'studio' && <span className="ml-auto text-xs" style={{ color: 'var(--text-muted)' }}>{left.toFixed(1)} transcription min left</span>}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

@@ -1,8 +1,8 @@
 'use client';
 
-import { Search, ChevronDown, LogOut, Settings, Menu, Sparkles } from 'lucide-react';
+import { Search, ChevronDown, LogOut, Settings, Menu } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
 
 export default function Topbar({
@@ -15,7 +15,12 @@ export default function Topbar({
 }) {
   const { user, signOut } = useAuth();
   const router = useRouter();
+  const pathname = usePathname();
+  // Search filters the project grids; elsewhere it would do nothing.
+  const canSearch = pathname === '/dashboard' || pathname === '/dashboard/projects';
   const [open, setOpen] = useState(false);
+  const [keys, setKeys] = useState('Ctrl K');
+  useEffect(() => { if (/Mac|iPhone|iPad/.test(navigator.platform)) setKeys('⌘K'); }, []);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -48,14 +53,15 @@ export default function Topbar({
         </button>
       )}
 
-      <div
-        className="flex flex-1 items-center gap-3 rounded-2xl px-4 py-3 transition focus-within:border-[var(--accent)]"
+      {canSearch ? <div
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl px-4 py-3 transition focus-within:border-[var(--accent)]"
         style={{ background: 'var(--bg-soft)', border: '1px solid var(--border)' }}
       >
         <Search size={17} style={{ color: 'var(--text-muted)' }} />
         <input
           ref={searchRef}
-          className="flex-1 bg-transparent text-sm outline-none"
+          aria-label="Search by title"
+          className="w-full min-w-0 flex-1 bg-transparent text-sm outline-none"
           placeholder="Search by title…"
           style={{ color: 'var(--text)' }}
           onChange={(e) => {
@@ -66,19 +72,12 @@ export default function Topbar({
           }}
         />
         <kbd
-          className="hidden rounded-md px-1.5 py-0.5 text-[10px] font-semibold sm:block"
+          className="hidden rounded-md px-1.5 py-0.5 text-xs font-medium sm:block"
           style={{ background: 'var(--card)', border: '1px solid var(--border)', color: 'var(--text-muted)' }}
         >
-          ⌘K
+          {keys}
         </kbd>
-      </div>
-
-      <button
-        onClick={() => router.push('/dashboard/subscription')}
-        className="btn-primary hidden !rounded-2xl !px-4 !py-3 text-sm sm:inline-flex"
-      >
-        <Sparkles size={15} /> Upgrade
-      </button>
+      </div> : <div className="flex-1" />}
 
       <div className="relative" ref={menuRef}>
         <button

@@ -1,106 +1,50 @@
 'use client';
 
-import { useState } from 'react';
 import Link from 'next/link';
-import { Gem, Rocket, Crown, CircleDot, Check } from 'lucide-react';
-import { PLANS, type PlanId } from '@/types';
+import { useState } from 'react';
+import { Check } from 'lucide-react';
+import { PLANS } from '@/types';
+import { useAuth } from '@/context/AuthContext';
 
-const ICONS: Record<PlanId, React.ReactNode> = {
-  free: <CircleDot size={22} />,
-  editor: <Gem size={22} />,
-  creator: <Rocket size={22} />,
-  studio: <Crown size={22} />,
-};
+const inr = (n: number) => `₹${n.toLocaleString('en-IN')}`;
+const SAVE = Math.max(...PLANS.filter((p) => p.priceMonthly).map((p) => Math.floor((1 - p.priceYearly / p.priceMonthly) * 100)));
 
 export default function Pricing() {
   const [yearly, setYearly] = useState(false);
-
+  const { user } = useAuth();
   return (
-    <section id="pricing" className="py-20">
-      <div className="container-page">
-        <h2 className="text-center text-4xl font-bold tracking-tight md:text-5xl">
-          <span className="gradient-text">Unbeatable Pricing</span> Across the Industry
-        </h2>
-
-        <div className="mt-10 flex items-center justify-center gap-3">
-          <div
-            className="flex items-center gap-1 rounded-full border p-1"
-            style={{ borderColor: 'var(--border)', background: 'var(--card)' }}
-          >
-            <button
-              onClick={() => setYearly(false)}
-              className={`rounded-full px-6 py-2 text-sm font-semibold transition ${!yearly ? 'bg-white text-black' : ''}`}
-              style={yearly ? { color: 'var(--text-muted)' } : {}}
-            >
-              Monthly
-            </button>
-            <button
-              onClick={() => setYearly(true)}
-              className={`flex items-center gap-2 rounded-full px-6 py-2 text-sm font-semibold transition ${yearly ? 'bg-white text-black' : ''}`}
-              style={!yearly ? { color: 'var(--text-muted)' } : {}}
-            >
-              Yearly <span className="text-xs font-bold text-emerald-400">SAVE</span>
-            </button>
+    <section id="pricing" className="lp-section">
+      <div className="lp-wrap">
+        <div className="flex flex-wrap items-end justify-between gap-8">
+          <div>
+            <h2 className="lp-h2">Pick a plan</h2>
+            <p className="lp-lead mt-4 max-w-[30rem]">Start free. Upgrade when you caption more or need higher quality exports.</p>
+          </div>
+          <div role="group" aria-label="Billing" className="flex rounded-full border p-1" style={{ borderColor: 'var(--lp-line)' }}>
+            {[false, true].map((y) => (
+              <button key={String(y)} type="button" aria-pressed={yearly === y} onClick={() => setYearly(y)} className="rounded-full px-5 py-2.5 text-[15px] font-semibold transition-colors"
+                style={yearly === y ? { background: 'var(--text)', color: 'var(--bg)' } : { color: 'var(--text-muted)' }}>{y ? `Yearly, save ${SAVE}%` : 'Monthly'}</button>
+            ))}
           </div>
         </div>
 
-        <div className="mt-12 grid gap-5 md:grid-cols-2 lg:grid-cols-4">
-          {PLANS.map((plan) => {
-            const price = yearly ? plan.priceYearly : plan.priceMonthly;
+        <div className="mt-12 grid overflow-hidden rounded-[20px] border md:grid-cols-2 lg:grid-cols-4" style={{ borderColor: 'var(--lp-line)', background: 'var(--lp-line)', gap: 1 }}>
+          {PLANS.map((p) => {
+            const price = yearly ? p.priceYearly : p.priceMonthly, free = p.priceMonthly === 0;
+            const href = free ? (user ? '/dashboard' : '/sign-in') : `/checkout?plan=${p.id}&billing=${yearly ? 'yearly' : 'monthly'}`;
             return (
-              <div
-                key={plan.id}
-                className="surface relative flex flex-col p-7"
-                style={
-                  plan.popular
-                    ? { borderColor: 'var(--accent)', boxShadow: '0 0 40px -10px var(--accent)' }
-                    : {}
-                }
-              >
-                {plan.popular && (
-                  <span
-                    className="absolute -top-3 right-6 rounded-full border px-3 py-1 text-xs font-semibold"
-                    style={{ borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--bg)' }}
-                  >
-                    Most Popular
-                  </span>
-                )}
-                <div
-                  className="mb-5 grid h-12 w-12 place-items-center rounded-full"
-                  style={{
-                    background: plan.popular ? 'var(--accent)' : 'var(--bg-soft)',
-                    color: plan.popular ? '#fff' : 'var(--text)',
-                  }}
-                >
-                  {ICONS[plan.id]}
+              <div key={p.id} className="flex flex-col p-7" style={{ background: p.popular ? 'color-mix(in srgb, var(--accent) 12%, var(--bg))' : 'var(--bg)' }}>
+                <div className="flex min-h-[30px] items-center justify-between gap-2">
+                  <h3 className="text-xl font-semibold">{p.name.replace(/ Plan$/, '')}</h3>
+                  {p.popular && <span className="rounded-md px-2.5 pb-0.5 pt-1 text-sm font-semibold text-white" style={{ background: 'var(--accent)' }}>Most popular</span>}
                 </div>
-                <h3 className="text-xl font-bold">{plan.name}</h3>
-                <div className="mt-3 flex items-end gap-1">
-                  <span className="text-4xl font-bold">₹{price}</span>
-                  {price > 0 && <span className="mb-1 text-xs gradient-text">+ GST</span>}
-                </div>
-                <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
-                  / per month
-                </p>
-                {plan.durationLimitText && (
-                  <p className="mt-2 text-sm font-semibold" style={{ color: 'var(--accent)' }}>
-                    {plan.durationLimitText}
-                  </p>
-                )}
-                <Link
-                  href={`/checkout?plan=${plan.id}&billing=${yearly ? 'yearly' : 'monthly'}`}
-                  className={`mt-6 text-center ${plan.popular ? 'btn-primary' : 'btn-ghost'} !py-2.5`}
-                >
-                  Get Started
-                </Link>
-                <div className="my-6 h-px" style={{ background: 'var(--border)' }} />
-                <p className="mb-3 text-sm font-semibold">{plan.tagline}</p>
-                <ul className="space-y-2.5">
-                  {plan.features.map((f) => (
-                    <li key={f} className="flex items-start gap-2 text-sm" style={{ color: 'var(--text-muted)' }}>
-                      <Check size={16} className="mt-0.5 shrink-0 text-accent" />
-                      {f}
-                    </li>
+                <p className="mt-5 text-[2.6rem] font-bold leading-none tracking-tight">{inr(price)}</p>
+                <p className="mt-2 min-h-[48px] text-[15px] leading-snug" style={{ color: 'var(--text-muted)' }}>{free ? 'No card needed' : yearly ? `a month plus GST, ${inr(price * 12)} billed yearly` : 'a month plus GST'}</p>
+                <Link href={href} className={`mt-5 text-center ${p.popular ? 'btn-primary' : 'btn-ghost'} !py-3`}>{free ? 'Start free' : `Choose ${p.name.replace(/ Plan$/, '')}`}</Link>
+                <p className="mt-7 font-semibold">{p.id === 'free' ? 'Includes' : p.tagline}</p>
+                <ul className="mt-3 space-y-2.5">
+                  {[`Videos up to ${p.uploadDurationMinutes} min each`, ...p.features].map((f) => (
+                    <li key={f} className="flex items-start gap-2.5 leading-snug" style={{ color: 'var(--text-muted)' }}><Check size={17} className="mt-0.5 shrink-0" style={{ color: 'var(--accent)' }} />{f}</li>
                   ))}
                 </ul>
               </div>

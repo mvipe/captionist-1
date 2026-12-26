@@ -1,269 +1,153 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, Volume2, VolumeX } from 'lucide-react';
 import type { Creator } from '@/types';
 import { DEMO_LANGUAGES, type DemoLanguage } from '@/lib/landingDefaults';
+import { LANGUAGES } from '@/lib/languages';
+import { useInView, useReducedMotion } from './useInView';
 
-/* ── Favourite creators — semicircle carousel ──────────────────────────────
-   Badges ride a shallow semicircular arc: they enter low on the left, rise up
-   and over the top, and descend on the right, fading in/out at the ends so the
-   loop is invisible. Positions are computed per animation frame from the arc's
-   parametric equation, so it stays smooth and responsive at any width. */
-const ARC_HEIGHT = 92; // px — how tall the dome is (bigger = more pronounced semicircle)
-const CONTAINER_H = 250; // px — vertical room for the arc + badge
-const EDGE_MARGIN = 90; // px — keep badges off the container edges
-const SPEED = 0.05; // loops per second (per badge)
+/* ── Favourite creators ────────────────────────────────────────────────────
+   One straight line with a fixed gap, so faces and names can never touch. The
+   creator nearest the middle is brought forward and their name turns into a
+   caption. One full set is always at least as wide as the row, so nobody is
+   on screen twice. Hover, touch or keyboard focus stops it. */
+const SPEED = 34; // px per second
 
-function CreatorBadge({ c }: { c: Creator }) {
+function Badge({ c }: { c: Creator }) {
   return (
-    <div className="flex w-28 flex-col items-center gap-3">
-      <div
-        className="h-20 w-20 overflow-hidden rounded-full border"
-        style={{ borderColor: 'var(--border)', background: 'var(--card)' }}
-      >
-        {c.avatarUrl ? (
+    <>
+      <span data-face className="block h-[108px] w-[108px] overflow-hidden rounded-full will-change-transform sm:h-[156px] sm:w-[156px]" style={{ background: 'var(--card)', boxShadow: '0 0 0 1px var(--lp-line)' }}>
+        {c.avatarUrl
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={c.avatarUrl} alt={c.name} className="h-full w-full object-cover" />
-        ) : (
-          <div className="grid h-full w-full place-items-center text-xl font-bold gradient-text">
-            {c.name.charAt(0)}
-          </div>
-        )}
-      </div>
-      <div className="text-center">
-        <p className="text-sm font-medium">{c.name}</p>
-        {c.subtitle && (
-          <p className="text-xs italic" style={{ color: 'var(--text-muted)' }}>
-            {c.subtitle}
-          </p>
-        )}
-      </div>
-    </div>
+          ? <img src={c.avatarUrl} alt="" draggable={false} className="h-full w-full object-cover" />
+          : <span className="grid h-full w-full place-items-center text-4xl font-bold">{c.name.charAt(0)}</span>}
+      </span>
+      <span data-name className="mt-7 block max-w-full truncate rounded-lg px-3 pb-0.5 pt-1.5 text-[17px] font-semibold leading-tight transition-colors duration-300 sm:text-xl">{c.name}</span>
+      <span className="mt-1 block h-6 max-w-full truncate px-2 text-[15px]" style={{ color: 'var(--text-muted)' }}>{c.subtitle}</span>
+    </>
   );
 }
 
 export function Creators({ creators }: { creators: Creator[] }) {
-  const trackRef = useRef<HTMLDivElement>(null);
-  const rafRef = useRef<number>();
-
-  // Repeat the list so the arc stays populated even with only a few creators.
-  const base = creators ?? [];
-  const reps = base.length ? Math.max(1, Math.ceil(9 / base.length)) : 0;
-  const items = Array.from({ length: reps }, () => base).flat();
+  const row = useRef<HTMLDivElement>(null), track = useRef<HTMLDivElement>(null);
+  const hold = useRef(false);
+  const inView = useInView(row, '100px'), still = useReducedMotion();
+  const n = creators.length;
+  const moves = n > 2 && !still;
 
   useEffect(() => {
-    const track = trackRef.current;
-    if (!track || !items.length) return;
-    const els = Array.from(track.children) as HTMLElement[];
-    const n = els.length;
-
-    const reduce =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-    const place = (progressBase: number) => {
-      const W = track.clientWidth || 1;
-      const cx = W / 2;
-      const Rx = Math.max(120, W / 2 - EDGE_MARGIN);
-      els.forEach((el, i) => {
-        const p = (progressBase + i / n) % 1; // 0 = left end … 1 = right end
-        const theta = Math.PI * (1 - p); // π (left) → 0 (right), over the top
-        const sin = Math.sin(theta);
-        const x = cx + Rx * Math.cos(theta);
-        const itemH = el.offsetHeight || 126;
-        const top = CONTAINER_H - itemH - ARC_HEIGHT * sin;
-        const scale = 0.82 + 0.18 * sin;
-        el.style.left = `${x}px`;
-        el.style.top = `${top}px`;
-        el.style.transform = `translate(-50%, 0) scale(${scale})`;
-        el.style.opacity = String(Math.max(0, Math.min(1, sin * 1.7)));
+    const r = row.current, t = track.current;
+    if (!r || !t || !moves) return;
+    const items = Array.from(t.children) as HTMLElement[];
+    const faces = items.map((el) => el.querySelector<HTMLElement>('[data-face]')!), names = items.map((el) => el.querySelector<HTMLElement>('[data-name]')!);
+    let step = 0, W = 0, x = 0, last = 0, raf = 0, front = -1;
+    const size = () => {
+      W = r.clientWidth; step = Math.max(W < 640 ? 188 : 232, Math.ceil(W / (n - 0.5)));
+      items.forEach((el) => { el.style.width = `${step}px`; });
+      t.style.width = `${step * items.length}px`;
+    };
+    const paint = () => {
+      const set = step * n; x = ((x % set) + set) % set;
+      t.style.transform = `translate3d(${-x}px,0,0)`;
+      let best = -1, near = Infinity;
+      items.forEach((_, i) => {
+        const d = Math.abs(i * step + step / 2 - x - W / 2);
+        const k = Math.max(0, 1 - d / step);            // 1 in the middle, 0 one place away
+        faces[i].style.transform = `scale(${1 + 0.17 * k * k * (3 - 2 * k)})`;
+        if (d < near) { near = d; best = i; }
       });
+      if (best !== front) { names[front]?.removeAttribute('data-front'); names[best].setAttribute('data-front', ''); front = best; }
     };
+    size(); x = step * n + step / 2 - W / 2; paint();
+    const loop = (now: number) => { if (last && !hold.current) x += (SPEED * Math.min(64, now - last)) / 1000; last = now; paint(); raf = requestAnimationFrame(loop); };
+    if (inView) raf = requestAnimationFrame(loop);
+    const ro = new ResizeObserver(() => { size(); paint(); }); ro.observe(r);
+    return () => { cancelAnimationFrame(raf); ro.disconnect(); };
+  }, [moves, n, inView]);
 
-    if (reduce) {
-      place(0);
-      return;
-    }
-
-    let progress = 0;
-    let last = performance.now();
-    const frame = (now: number) => {
-      progress = (progress + ((now - last) / 1000) * SPEED) % 1;
-      last = now;
-      place(progress);
-      rafRef.current = requestAnimationFrame(frame);
-    };
-    rafRef.current = requestAnimationFrame(frame);
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items.length]);
-
-  if (!base.length) return null;
-
+  if (!n) return null;
+  const stop = (v: boolean) => () => { hold.current = v; };
   return (
-    <section className="py-20">
-      <div className="container-page text-center">
-        <h2 className="text-4xl font-bold tracking-tight md:text-5xl">
-          Powering teams of your <span className="gradient-text">Favourite Creators</span>
-        </h2>
-      </div>
-
-      {/* max-w-4xl keeps the arc off the screen edges (padding both sides) */}
-      <div
-        ref={trackRef}
-        className="marquee-mask relative mx-auto mt-8 w-full max-w-4xl overflow-hidden px-4"
-        style={{ height: CONTAINER_H }}
-      >
-        {items.map((c, i) => (
-          <div key={`${c.id}-${i}`} className="absolute left-0 top-0 opacity-0 will-change-transform">
-            <CreatorBadge c={c} />
-          </div>
-        ))}
+    <section className="overflow-hidden pb-8 pt-[clamp(4.5rem,9vw,8rem)]">
+      <div className="lp-wrap"><h2 className="lp-h2 mx-auto max-w-[18ch] text-center">Powering teams of your favourite creators</h2></div>
+      <div ref={row} onPointerEnter={stop(true)} onPointerLeave={stop(false)} className={`mx-auto mt-10 w-full max-w-[1240px] overflow-hidden pt-5 ${moves ? 'fade-x' : ''}`}>
+        <div ref={track} className={moves ? 'flex' : 'flex flex-wrap justify-center gap-x-10 gap-y-10'}>
+          {(moves ? [0, 1, 2] : [0]).flatMap((rep) => creators.map((c) => (
+            <div key={`${c.id}-${rep}`} aria-hidden={rep > 0} className="creator flex min-w-0 shrink-0 flex-col items-center px-1 text-center"><Badge c={c} /></div>
+          )))}
+        </div>
       </div>
     </section>
   );
 }
 
-/* ── "Select your Language" demo player ───────────────────────────────────
-   Only languages that actually have a video are shown, and the exact clip for
-   the chosen language + Native/Roman variant is served directly. The video
-   starts with sound ON (falling back to muted only if the browser blocks
-   audible autoplay), and BOTH the volume button and the native controls toggle
-   sound. */
+/* ── Select your language ──────────────────────────────────────────────────
+   Starts when it scrolls into view, with sound if the browser allows it, and
+   stops when it leaves. */
 export function LanguageSelect({ languages }: { languages?: DemoLanguage[] }) {
   const langs = languages && languages.length ? languages : DEMO_LANGUAGES;
-  const [selectedName, setSelectedName] = useState(langs[0]?.name ?? '');
+  const [name, setName] = useState(langs[0]?.name ?? '');
   const [variant, setVariant] = useState<'native' | 'roman'>('native');
   const [errored, setErrored] = useState(false);
   const [muted, setMuted] = useState(false);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const video = useRef<HTMLVideoElement>(null), frame = useRef<HTMLDivElement>(null);
+  const inView = useInView(frame, '-25% 0px'), still = useReducedMotion();
 
-  const selected = langs.find((l) => l.name === selectedName) ?? langs[0];
-  const hasVariants = !!selected && !selected.single && !!(selected.native && selected.roman);
-  const videoSrc = !selected
-    ? ''
-    : selected.single
-      ? selected.single
-      : variant === 'roman'
-        ? selected.roman || selected.native || ''
-        : selected.native || selected.roman || '';
+  const sel = langs.find((l) => l.name === name) ?? langs[0];
+  const both = !!sel && !sel.single && !!sel.native && !!sel.roman;
+  const src = !sel ? '' : sel.single || (variant === 'roman' ? sel.roman || sel.native : sel.native || sel.roman) || '';
+  const sample = LANGUAGES.find((l) => l.name.toLowerCase() === sel?.name.toLowerCase());
 
-  // Try to autoplay with sound; if the browser refuses, mute and play anyway.
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v || !videoSrc || errored) return;
+    const v = video.current; if (!v || !src || errored) return;
+    if (!inView) { v.pause(); return; }
+    if (still) return;
     v.muted = muted;
-    v.play().catch(() => {
-      if (!v.muted) {
-        v.muted = true;
-        setMuted(true);
-        v.play().catch(() => {});
-      }
-    });
+    v.play().catch(() => { if (!v.muted) { v.muted = true; setMuted(true); v.play().catch(() => {}); } });
+    // `muted` is applied by the button itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [videoSrc]);
+  }, [src, inView, errored, still]);
 
-  const choose = (name: string) => {
-    setSelectedName(name);
-    setVariant('native');
-    setErrored(false);
-  };
-  const chooseVariant = (mode: 'native' | 'roman') => {
-    setVariant(mode);
-    setErrored(false);
-  };
-  const toggleMute = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    const next = !v.muted;
-    v.muted = next;
-    setMuted(next);
-    if (!next) v.play().catch(() => {});
-  };
+  const toggle = () => { const v = video.current; if (!v) return; v.muted = !v.muted; setMuted(v.muted); if (!v.muted) v.play().catch(() => {}); };
 
   return (
-    <section className="py-20">
-      <div className="container-page grid items-center gap-8 md:grid-cols-2">
-        <div className="surface p-8">
-          <h3 className="mb-8 text-2xl font-bold">Select your Language</h3>
-          <div className="flex flex-wrap gap-3">
-            {langs.map((lang) => {
-              const active = selected?.name === lang.name;
-              return (
-                <button
-                  key={lang.name}
-                  onClick={() => choose(lang.name)}
-                  className="flex items-center gap-2 rounded-full border px-5 py-2.5 text-sm font-medium transition"
-                  style={{
-                    borderColor: active ? 'var(--accent)' : 'var(--border)',
-                    color: active ? 'var(--accent)' : 'var(--text)',
-                    background: active ? 'rgba(79,140,255,0.12)' : 'transparent',
-                  }}
-                >
-                  {active && <CheckCircle2 size={16} />}
-                  {lang.name}
-                </button>
-              );
+    <section id="languages" className="lp-section">
+      <div className="lp-wrap grid items-center gap-10 lg:grid-cols-[5fr_7fr] lg:gap-16">
+        <div>
+          <h2 className="lp-h2">Select your language</h2>
+          <p className="lp-lead mt-4 max-w-[30rem]">Pick one and play the clip to see how its captions look, in its own script or in Roman.</p>
+          <div className="mt-7 flex flex-wrap gap-2.5">
+            {langs.map((l) => {
+              const on = l.name === sel?.name;
+              return <button key={l.name} type="button" aria-pressed={on} onClick={() => { setName(l.name); setVariant('native'); setErrored(false); }} className="lp-chip">{on && <CheckCircle2 size={16} />}{l.name}</button>;
             })}
           </div>
-
-          {hasVariants && (
-            <div className="mt-5 flex flex-wrap gap-2">
-              {(['native', 'roman'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  onClick={() => chooseVariant(mode)}
-                  className="rounded-full border px-4 py-2 text-sm font-medium capitalize transition"
-                  style={{
-                    borderColor: variant === mode ? 'var(--accent)' : 'var(--border)',
-                    color: variant === mode ? 'var(--accent)' : 'var(--text)',
-                    background: variant === mode ? 'rgba(79,140,255,0.12)' : 'transparent',
-                  }}
-                >
-                  {mode === 'native' ? 'Native' : 'Roman'}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="mt-7 min-h-[84px]">
+            {both ? (
+              <div className="grid max-w-[26rem] grid-cols-2 overflow-hidden rounded-xl border" style={{ borderColor: 'var(--lp-line)' }} role="group" aria-label="Script">
+                {(['native', 'roman'] as const).map((m) => (
+                  <button key={m} type="button" aria-pressed={variant === m} onClick={() => { setVariant(m); setErrored(false); }} className="px-4 py-3 text-left transition-colors"
+                    style={variant === m ? { background: 'color-mix(in srgb, var(--accent) 14%, transparent)', boxShadow: 'inset 0 0 0 2px var(--accent)', borderRadius: 11 } : { color: 'var(--text-muted)' }}>
+                    <span className="block text-[15px] font-semibold">{m === 'native' ? 'Native script' : 'Roman script'}</span>
+                    <span className="mt-0.5 block truncate text-[15px]">{(m === 'native' ? sample?.native : sample?.roman) || ' '}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
 
-        <div
-          className="surface relative aspect-video overflow-hidden rounded-2xl border"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          {!errored && videoSrc && (
-            <button
-              onClick={toggleMute}
-              aria-label={muted ? 'Unmute' : 'Mute'}
-              className="absolute right-4 top-4 z-10 grid h-10 w-10 place-items-center rounded-full text-white backdrop-blur transition hover:opacity-90"
-              style={{ background: 'rgba(0,0,0,0.55)' }}
-            >
-              {muted ? <VolumeX size={18} /> : <Volume2 size={18} className="text-accent" />}
-            </button>
-          )}
-          {errored || !videoSrc ? (
-            <div
-              className="grid h-full w-full place-items-center bg-[var(--bg-soft)] px-6 text-center text-sm"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              Video preview is not available for this language yet.
-            </div>
+        <div ref={frame} className="lp-frame relative aspect-video">
+          {errored || !src ? (
+            <div className="grid h-full w-full place-items-center px-6 text-center" style={{ color: 'var(--text-muted)' }}>This clip could not be loaded. Pick another language.</div>
           ) : (
-            <video
-              ref={videoRef}
-              key={videoSrc}
-              src={videoSrc}
-              controls
-              autoPlay
-              loop
-              playsInline
-              muted={muted}
-              className="h-full w-full object-cover"
-              onError={() => setErrored(true)}
-            />
+            <>
+              <video ref={video} key={src} src={src} poster={undefined} controls={still} loop playsInline muted={muted} preload={inView ? 'auto' : 'metadata'} className="h-full w-full object-cover" onError={() => setErrored(true)} />
+              <button type="button" onClick={toggle} aria-label={muted ? 'Turn sound on' : 'Turn sound off'} className="absolute right-3 top-3 inline-flex items-center gap-2 rounded-full px-3 py-2.5 text-[15px] sm:right-4 sm:top-4 sm:px-4 font-semibold text-white backdrop-blur-md transition-opacity hover:opacity-85" style={{ background: 'rgba(0,0,0,.62)' }}>
+                {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}<span className="hidden sm:inline">{muted ? 'Turn sound on' : 'Sound on'}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
