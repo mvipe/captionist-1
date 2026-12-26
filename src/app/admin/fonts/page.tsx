@@ -92,7 +92,7 @@ export default function AdminFonts() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-3xl font-extrabold">Fonts &amp; Text Styles</h1>
+      <h1 className="page-title">Fonts &amp; Text Styles</h1>
       <p className="-mt-2 text-sm" style={{ color: 'var(--text-muted)' }}>
         Paste a Google Fonts stylesheet URL and the matching CSS font-family to make it available in the caption editor.
       </p>

@@ -37,6 +37,8 @@ export async function GET(req: NextRequest) {
     MSG91_AUTH_KEY: present('MSG91_AUTH_KEY'),
     MSG91_OTP_TEMPLATE_ID: present('MSG91_OTP_TEMPLATE_ID'),
     MSG91_SENDER_ID: present('MSG91_SENDER_ID'),
+    SARVAM_API_KEY: present('SARVAM_API_KEY'),
+    ELEVENLABS_API_KEY: present('ELEVENLABS_API_KEY'),
     OPENAI_API_KEY: present('OPENAI_API_KEY'),
     RAZORPAY_KEY_ID: present('RAZORPAY_KEY_ID'),
     RAZORPAY_KEY_SECRET: present('RAZORPAY_KEY_SECRET'),

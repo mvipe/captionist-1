@@ -56,7 +56,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       <aside className="hidden lg:block">
         <Sidebar />
       </aside>
-      <div className="flex flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col">
         <Topbar onToggleSidebar={() => setSidebarOpen((o) => !o)} />
         <main className="flex-1 px-3 pb-10 pt-6 sm:px-5">{children}</main>
       </div>

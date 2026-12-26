@@ -19,23 +19,32 @@ export interface AnimStop {
   /** translate, in px at a 720p reference height (scaled by the renderer) */
   tx?: number;
   ty?: number;
-  /** translate as a fraction of the token's own size (from % / em units) */
+  /** translate in em (multiples of the font size) */
   txEm?: number;
   tyEm?: number;
+  /** translate as a fraction of the element's own width / height (CSS %) */
+  txPct?: number;
+  tyPct?: number;
   sx?: number;
   sy?: number;
   /** rotation in degrees */
   rot?: number;
   blur?: number;
+  blurEm?: number;
+  /** curve from this stop to the next, as cubic-bezier control points */
+  bez?: Bezier;
 }
+
+export type Bezier = [number, number, number, number];
 
 export interface AnimSample {
   opacity: number;
   tx: number; ty: number;
   txEm: number; tyEm: number;
+  txPct: number; tyPct: number;
   sx: number; sy: number;
   rot: number;
-  blur: number;
+  blur: number; blurEm: number;
 }
 
 export interface AnimTrack {
@@ -44,7 +53,7 @@ export interface AnimTrack {
   ease: 'linear' | 'ease' | 'back';
 }
 
-export const NEUTRAL: AnimSample = { opacity: 1, tx: 0, ty: 0, txEm: 0, tyEm: 0, sx: 1, sy: 1, rot: 0, blur: 0 };
+export const NEUTRAL: AnimSample = { opacity: 1, tx: 0, ty: 0, txEm: 0, tyEm: 0, txPct: 0, tyPct: 0, sx: 1, sy: 1, rot: 0, blur: 0, blurEm: 0 };
 
 /* ══════════════════════ built-ins ══════════════════════
  * These mirror the .cap-* classes in globals.css exactly. If you change one,
@@ -62,23 +71,49 @@ export const BUILTIN_TRACKS: Record<string, AnimTrack> = {
   },
   zoom: { ease: 'ease', stops: [{ p: 0, opacity: 0, sx: 1.7, sy: 1.7 }, { p: 1, opacity: 1, sx: 1, sy: 1 }] },
   scale: { ease: 'ease', stops: [{ p: 0, opacity: 0.3, sx: 0.55, sy: 0.55 }, { p: 1, opacity: 1, sx: 1, sy: 1 }] },
-  slide: { ease: 'ease', stops: [{ p: 0, opacity: 0, tx: -56 }, { p: 1, opacity: 1, tx: 0 }] },
-  slideup: { ease: 'ease', stops: [{ p: 0, opacity: 0, ty: 48 }, { p: 1, opacity: 1, ty: 0 }] },
+  slide: { ease: 'ease', stops: [{ p: 0, opacity: 0, txEm: -1.2 }, { p: 1, opacity: 1, txEm: 0 }] },
+  slideup: { ease: 'ease', stops: [{ p: 0, opacity: 0, tyEm: 1 }, { p: 1, opacity: 1, tyEm: 0 }] },
+  drop: {
+    ease: 'ease',
+    stops: [{ p: 0, opacity: 0, tyEm: -1.1 }, { p: 0.6, opacity: 1, tyEm: 0.14 }, { p: 1, opacity: 1, tyEm: 0 }],
+  },
+  bounce: {
+    ease: 'ease',
+    stops: [
+      { p: 0, opacity: 0, tyEm: 0.9 }, { p: 0.4, opacity: 1, tyEm: -0.28 },
+      { p: 0.7, opacity: 1, tyEm: 0.1 }, { p: 1, opacity: 1, tyEm: 0 },
+    ],
+  },
+  swing: {
+    ease: 'ease',
+    stops: [{ p: 0, opacity: 0, rot: -14 }, { p: 0.5, opacity: 1, rot: 7 }, { p: 0.78, opacity: 1, rot: -3 }, { p: 1, opacity: 1, rot: 0 }],
+  },
+  blur: { ease: 'ease', stops: [{ p: 0, opacity: 0, blurEm: 0.35, sx: 1.08, sy: 1.08 }, { p: 1, opacity: 1, blurEm: 0, sx: 1, sy: 1 }] },
+  stretch: { ease: 'back', stops: [{ p: 0, opacity: 0, sx: 0.2, sy: 1.25 }, { p: 1, opacity: 1, sx: 1, sy: 1 }] },
 };
 
 /* ══════════════════════ sampling ══════════════════════ */
 
-const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
-// approximates cubic-bezier(.2,1.4,.4,1) — the overshoot used by .cap-pop
-const easeBack = (t: number) => {
-  const c1 = 1.70158, c3 = c1 + 1;
-  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-};
-
-function applyEase(kind: AnimTrack['ease'], t: number) {
-  if (kind === 'linear') return t;
-  return kind === 'back' ? easeBack(t) : easeOut(t);
+/** The same curve maths browsers use, so an exported frame lands exactly where
+ *  the CSS preview does. (It used to be approximated with a different curve.) */
+export function cubicBezier([x1, y1, x2, y2]: Bezier, x: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  if (x1 === y1 && x2 === y2) return x;
+  const f = (a: number, b: number, t: number) => ((1 - 3 * b + 3 * a) * t + (3 * b - 6 * a)) * t * t + 3 * a * t;
+  let lo = 0, hi = 1, t = x;
+  for (let i = 0; i < 24; i++) {
+    const v = f(x1, x2, t);
+    if (Math.abs(v - x) < 1e-5) break;
+    if (v < x) lo = t; else hi = t;
+    t = (lo + hi) / 2;
+  }
+  return f(y1, y2, t);
 }
+
+const CURVES: Record<AnimTrack['ease'], Bezier> = {
+  linear: [0, 0, 1, 1], ease: [0.25, 0.1, 0.25, 1], back: [0.2, 1.4, 0.4, 1],
+};
 
 const pick = (s: AnimStop, k: keyof AnimStop, fallback: number) =>
   (s[k] as number | undefined) ?? fallback;
@@ -97,7 +132,7 @@ export function sampleTrack(track: AnimTrack | null | undefined, p: number): Ani
   if (t >= stops[stops.length - 1].p) { a = b = stops[stops.length - 1]; }
 
   const span = b.p - a.p;
-  const local = span <= 0 ? 1 : applyEase(track.ease, (t - a.p) / span);
+  const local = span <= 0 ? 1 : cubicBezier(a.bez || CURVES[track.ease], (t - a.p) / span);
   const mix = (k: keyof AnimStop, def: number) => {
     const av = pick(a, k, def), bv = pick(b, k, def);
     return av + (bv - av) * local;
@@ -107,9 +142,10 @@ export function sampleTrack(track: AnimTrack | null | undefined, p: number): Ani
     opacity: mix('opacity', 1),
     tx: mix('tx', 0), ty: mix('ty', 0),
     txEm: mix('txEm', 0), tyEm: mix('tyEm', 0),
+    txPct: mix('txPct', 0), tyPct: mix('tyPct', 0),
     sx: mix('sx', 1), sy: mix('sy', 1),
     rot: mix('rot', 0),
-    blur: mix('blur', 0),
+    blur: Math.max(0, mix('blur', 0)), blurEm: Math.max(0, mix('blurEm', 0)),
   };
 }
 
@@ -143,14 +179,14 @@ export function extractKeyframeBlocks(css: string): { name: string; body: string
 
 const NUM = '([-+]?[0-9]*\\.?[0-9]+)';
 
-function readLength(value: string): { px: number; em: number } {
+function readLength(value: string): { px: number; em: number; pct: number } {
   const m = value.trim().match(new RegExp(`^${NUM}\\s*(px|%|em|rem|vh|vw)?$`, 'i'));
-  if (!m) return { px: 0, em: 0 };
+  if (!m) return { px: 0, em: 0, pct: 0 };
   const n = parseFloat(m[1]);
   const unit = (m[2] || 'px').toLowerCase();
-  // % and em are relative to the animated element (its own size / font size).
-  if (unit === '%' || unit === 'em' || unit === 'rem') return { px: 0, em: unit === '%' ? n / 100 : n };
-  return { px: n, em: 0 };
+  if (unit === '%') return { px: 0, em: 0, pct: n / 100 };
+  if (unit === 'em' || unit === 'rem') return { px: 0, em: n, pct: 0 };
+  return { px: n, em: 0, pct: 0 };
 }
 
 function parseTransform(value: string, into: AnimStop) {
@@ -161,13 +197,13 @@ function parseTransform(value: string, into: AnimStop) {
     const args = m[2].split(',').map((x) => x.trim()).filter(Boolean);
     const num = (i: number) => parseFloat(args[i] || '0') || 0;
     switch (fn) {
-      case 'translatex': { const l = readLength(args[0] || '0'); into.tx = (into.tx || 0) + l.px; into.txEm = (into.txEm || 0) + l.em; break; }
-      case 'translatey': { const l = readLength(args[0] || '0'); into.ty = (into.ty || 0) + l.px; into.tyEm = (into.tyEm || 0) + l.em; break; }
+      case 'translatex': { const l = readLength(args[0] || '0'); into.tx = (into.tx || 0) + l.px; into.txEm = (into.txEm || 0) + l.em; into.txPct = (into.txPct || 0) + l.pct; break; }
+      case 'translatey': { const l = readLength(args[0] || '0'); into.ty = (into.ty || 0) + l.px; into.tyEm = (into.tyEm || 0) + l.em; into.tyPct = (into.tyPct || 0) + l.pct; break; }
       case 'translate':
       case 'translate3d': {
         const lx = readLength(args[0] || '0'); const ly = readLength(args[1] || '0');
-        into.tx = (into.tx || 0) + lx.px; into.txEm = (into.txEm || 0) + lx.em;
-        into.ty = (into.ty || 0) + ly.px; into.tyEm = (into.tyEm || 0) + ly.em;
+        into.tx = (into.tx || 0) + lx.px; into.txEm = (into.txEm || 0) + lx.em; into.txPct = (into.txPct || 0) + lx.pct;
+        into.ty = (into.ty || 0) + ly.px; into.tyEm = (into.tyEm || 0) + ly.em; into.tyPct = (into.tyPct || 0) + ly.pct;
         break;
       }
       case 'scale': into.sx = num(0); into.sy = args.length > 1 ? num(1) : num(0); break;
@@ -184,6 +220,17 @@ function parseTransform(value: string, into: AnimStop) {
       default: break;
     }
   }
+}
+
+const NAMED: Record<string, Bezier> = {
+  linear: [0, 0, 1, 1], ease: [0.25, 0.1, 0.25, 1], 'ease-in': [0.42, 0, 1, 1], 'ease-out': [0, 0, 0.58, 1], 'ease-in-out': [0.42, 0, 0.58, 1],
+};
+function parseTiming(value: string): Bezier | undefined {
+  const v = value.trim().toLowerCase();
+  if (NAMED[v]) return NAMED[v];
+  const m = v.match(/^cubic-bezier\(([^)]+)\)$/);
+  const n = m ? m[1].split(',').map(Number) : [];
+  return n.length === 4 && n.every((x) => isFinite(x)) && n[0] >= 0 && n[0] <= 1 && n[2] >= 0 && n[2] <= 1 ? (n as Bezier) : undefined;
 }
 
 /** Parse one `@keyframes` body into a sampled track. */
@@ -205,7 +252,10 @@ export function parseKeyframeBody(body: string, ease: AnimTrack['ease'] = 'ease'
       else if (prop === 'scale') { const n = parseFloat(value); if (!isNaN(n)) { base.sx = n; base.sy = n; } }
       else if (prop === 'rotate') { const n = parseFloat(value); if (!isNaN(n)) base.rot = n; }
       else if (prop === 'translate') parseTransform(`translate(${value})`, base);
-      else if (prop === 'filter') { const b = value.match(/blur\(\s*([\d.]+)px\s*\)/i); if (b) base.blur = parseFloat(b[1]); }
+      else if (prop === 'filter') {
+        const b = value.match(/blur\(\s*([\d.]+)(px|em)?\s*\)/i);
+        if (b) { if ((b[2] || 'px').toLowerCase() === 'em') base.blurEm = parseFloat(b[1]); else base.blur = parseFloat(b[1]); }
+      } else if (prop === 'animation-timing-function') base.bez = parseTiming(value);
     }
     for (const sel of selectors) {
       let p: number | null = null;
@@ -227,7 +277,7 @@ const ALLOWED_PROPS = new Set([
   'transform', 'opacity', 'filter', 'color', 'background-color', 'letter-spacing',
   'word-spacing', 'text-shadow', '-webkit-text-stroke', '-webkit-text-stroke-color',
   '-webkit-text-stroke-width', 'scale', 'rotate', 'translate', 'visibility',
-  'font-weight', 'font-size', 'text-decoration-color', 'clip-path',
+  'font-weight', 'font-size', 'text-decoration-color', 'clip-path', 'animation-timing-function',
 ]);
 
 const FORBIDDEN = /(url\s*\(|expression\s*\(|javascript\s*:|@import|<|>|behavior\s*:|binding\s*:)/i;

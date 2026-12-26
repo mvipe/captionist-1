@@ -22,7 +22,7 @@ export default function SubscriptionPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-3xl font-extrabold">Manage Subscription</h1>
+        <h1 className="page-title">Plan and billing</h1>
         <div className="surface flex items-center gap-2 px-4 py-2" style={{ background: 'var(--bg-soft)' }}>
           <span className="h-2 w-2 rounded-full bg-green-500" />
           <span className="text-sm font-semibold">{plan.name} · Active</span>
@@ -58,7 +58,7 @@ export default function SubscriptionPage() {
             <span className="text-sm" style={{ color: 'var(--text-muted)' }}>Current Plan</span>
             <span className="mt-1 text-2xl font-extrabold gradient-text">{plan.name}</span>
             <span className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>
-              {plan.id === 'free' ? 'Free forever' : `₹${plan.priceMonthly}/mo`}
+              {plan.id === 'free' ? 'Free forever' : `₹${plan.priceMonthly.toLocaleString('en-IN')} a month`}
             </span>
             {plan.durationLimitText && (
               <span className="mt-2 text-sm font-semibold" style={{ color: 'var(--accent)' }}>
@@ -72,8 +72,8 @@ export default function SubscriptionPage() {
                 </li>
               ))}
             </ul>
-            <button onClick={() => setTab('Plans & Upgrades')} className="btn-primary mt-auto w-full !py-2.5 text-sm">
-              Upgrade plan
+            <button onClick={() => setTab('Plans & Upgrades')} className="btn-primary mt-7 w-full !py-2.5 text-sm">
+              See all plans
             </button>
           </div>
         </div>
@@ -90,7 +90,7 @@ export default function SubscriptionPage() {
                   className="rounded-full px-5 py-2 text-sm font-semibold capitalize transition"
                   style={billing === b ? { background: 'var(--accent)', color: '#fff' } : { color: 'var(--text-muted)' }}
                 >
-                  {b} {b === 'yearly' && <span className="opacity-80">(save ~17%)</span>}
+                  {b} {b === 'yearly' && <span className="opacity-80">(save 16%)</span>}
                 </button>
               ))}
             </div>
@@ -107,12 +107,12 @@ export default function SubscriptionPage() {
                 >
                   {p.popular && (
                     <span className="absolute -top-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-xs font-bold text-white" style={{ background: 'var(--accent)' }}>
-                      POPULAR
+                      Most popular
                     </span>
                   )}
                   <h3 className="text-lg font-bold">{p.name}</h3>
                   <div className="mt-2 flex items-baseline gap-1">
-                    <span className="text-3xl font-extrabold">₹{price}</span>
+                    <span className="text-3xl font-extrabold">₹{price.toLocaleString('en-IN')}</span>
                     {p.id !== 'free' && <span className="text-sm" style={{ color: 'var(--text-muted)' }}>/mo</span>}
                   </div>
                   <p className="mt-1 text-xs" style={{ color: 'var(--text-muted)' }}>{p.tagline}</p>
@@ -173,7 +173,7 @@ function UsageBar({ label, used, total, pct }: { label: string; used: string; to
         </span>
       </div>
       <div className="h-2 overflow-hidden rounded-full" style={{ background: 'var(--border)' }}>
-        <div className="h-full rounded-full" style={{ width: `${Math.min(100, Math.max(2, pct))}%`, background: 'var(--accent)' }} />
+        <div className="h-full rounded-full" style={{ width: `${pct > 0 ? Math.min(100, Math.max(2, pct)) : 0}%`, background: 'var(--accent)' }} />
       </div>
     </div>
   );

@@ -1,387 +1,203 @@
 /**
- * Client-side audio extraction + voice-activity detection.
+ * Getting speech out of a video, in the browser.
  *
- * OpenAI accepts max 25 MB per file, but a 500 MB video's AUDIO is tiny once
- * re-encoded: 16 kHz mono @ 64 kbps ≈ 28 MB per HOUR. So we decode the video's
- * audio track in the browser, resample to 16 kHz mono (what the models use
- * internally anyway), encode to MP3, and split it up.
+ *   decode → 16 kHz mono → level → find the voice → cut at PAUSES
  *
- * Why the pieces are now SHORT (40–60 s, not 5–8 minutes)
- * ───────────────────────────────────────────────────────
- * Transcription is billed per second of audio, so 15 × 40 s costs exactly the
- * same as 2 × 5 min. But short pieces are dramatically more accurate:
- *
- *  • whisper-1's word timestamps drift the further it gets into a file. Inside a
- *    40-second window the drift is negligible, and because every window's
- *    timings are re-anchored to its own absolute start, an error can never
- *    propagate past the window boundary. Long chunks let drift accumulate for
- *    minutes — that is why captions went out of sync after a gap.
- *
- *  • both models skip far less on short audio, so whole stretches stop going
- *    missing in the first place.
- *
- *  • each request finishes in a few seconds, so the windows can run several at a
- *    time (net faster than long sequential chunks) and every request stays well
- *    inside the serverless timeout — including Vercel Hobby's 60 s.
- *
- * `speechRegions()` is the other half of the fix: an energy VAD with a LOCAL
- * adaptive noise floor. It tells the orchestrator where a voice exists, so
- * "every voice-over gets a caption" is verified rather than hoped for, and so
- * recovered words are only ever placed on top of actual speech.
+ * The old version cut every 45 seconds regardless of what was being said, then
+ * sent 6 extra seconds of overlap per piece and tried to reconcile the two
+ * copies. Cutting where nobody is speaking means no word is ever split, nothing
+ * is sent (or paid for) twice, and long silences are not sent at all.
  */
-import { Mp3Encoder } from '@breezystack/lamejs';
+import type { Span } from './align';
 
-export interface AudioChunk {
-  blob: Blob;         // MP3 data
-  offsetSec: number;  // where this window's AUDIO starts in the original video
-  durationSec: number;// length of this window's audio (includes the overlap)
-  /** Nominal (non-overlapping) window this piece OWNS, in original-video time.
-   *  Pieces overlap by OVERLAP_SECONDS so a word spoken across a cut is never
-   *  lost; the merge step assigns each caption to exactly one owner. */
-  windowStartSec: number;
-  windowEndSec: number;
-  /** Absolute time where this window's audio ends. */
-  audioEndSec: number;
-  isFirst: boolean;
-  isLast: boolean;
+export const AUDIO_SAMPLE_RATE = 16000;
+const RATE = AUDIO_SAMPLE_RATE;
+const FRAME = RATE / 50; // 20 ms
+
+/** WAV: lossless and instant to produce. The old MP3 step cost both quality and time. */
+export function wavBlob(pcm: Int16Array, sampleRate = RATE): Blob {
+  const head = new DataView(new ArrayBuffer(44));
+  const str = (o: number, s: string) => { for (let i = 0; i < s.length; i++) head.setUint8(o + i, s.charCodeAt(i)); };
+  const bytes = pcm.length * 2;
+  str(0, 'RIFF'); head.setUint32(4, 36 + bytes, true); str(8, 'WAVEfmt ');
+  head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, 1, true);
+  head.setUint32(24, sampleRate, true); head.setUint32(28, sampleRate * 2, true);
+  head.setUint16(32, 2, true); head.setUint16(34, 16, true);
+  str(36, 'data'); head.setUint32(40, bytes, true);
+  return new Blob([head, pcm.slice()], { type: 'audio/wav' });
 }
 
-const TARGET_RATE = 16000;
-const BITRATE_KBPS = 96; // 32 then 64 were both lossy enough to cost words; 96 is ~2 MB/min
-
-/** Window length for a normal video. Short enough that whisper's word
- *  timestamps stay tight, long enough that the models still get context. */
-const WINDOW_SECONDS = 45;
-/** Long videos use a bigger window purely to bound the number of requests. */
-const LONG_WINDOW_SECONDS = 60;
-const LONG_VIDEO_SECONDS = 20 * 60;
-/** Context audio added to BOTH sides of every window.
- *
- *  This used to be backwards-only, which quietly lost a word at every single
- *  boundary: a window's audio ended exactly where its owned range ended, so a
- *  word straddling that instant was cut in half and often dropped — yet the
- *  word's midpoint still fell inside THAT window's range, so the next window's
- *  copy of it was discarded as not-its-own. Overlapping both sides means every
- *  window hears its whole range plus run-up and run-out. */
-const OVERLAP_SECONDS = 3;
-
-export const AUDIO_SAMPLE_RATE = TARGET_RATE;
-
-export type Span = [number, number];
-
-export interface ExtractResult {
-  chunks: AudioChunk[];
-  /** Full 16 kHz mono PCM of the whole media — kept so the caller can re-encode
-   *  arbitrary time ranges for the recovery and re-sync passes. */
-  pcm: Int16Array;
-  sampleRate: number;
-  durationSec: number;
-  windowSeconds: number;
+export function clipPcm(pcm: Int16Array, from: number, to: number): Int16Array {
+  const a = Math.max(0, Math.floor(from * RATE));
+  return pcm.subarray(a, Math.min(pcm.length, Math.max(a + 1, Math.ceil(to * RATE))));
 }
 
-/** Encode a slice of 16 kHz mono Int16 PCM to an MP3 Blob. */
-async function encodePcm(slice: Int16Array, yieldEvery = 40): Promise<Blob> {
-  const enc = new Mp3Encoder(1, TARGET_RATE, BITRATE_KBPS);
-  const parts: Uint8Array[] = [];
-  const BLOCK = 1152 * 20;
-  let b = 0;
-  for (let i = 0; i < slice.length; i += BLOCK, b++) {
-    const out = enc.encodeBuffer(slice.subarray(i, i + BLOCK));
-    if (out.length) parts.push(new Uint8Array(out));
-    if (yieldEvery && b % yieldEvery === 0) await new Promise((r) => setTimeout(r, 0)); // keep UI responsive
-  }
-  const end = enc.flush();
-  if (end.length) parts.push(new Uint8Array(end));
-  return new Blob(parts as BlobPart[], { type: 'audio/mpeg' });
+/* ── Level ─────────────────────────────────────────────────────────────────── */
+
+/** Bring quiet phone recordings up to a normal level. Uses the 99.5th
+ *  percentile rather than the peak, so one clap cannot stop the boost. */
+export function levelGain(x: Float32Array): number {
+  if (!x.length) return 1;
+  const hist = new Uint32Array(1000);
+  const step = Math.max(1, Math.floor(x.length / 400_000));
+  let n = 0;
+  for (let i = 0; i < x.length; i += step) { hist[Math.min(999, Math.floor(Math.abs(x[i]) * 1000))]++; n++; }
+  let acc = 0, p = 0;
+  for (let b = 999; b >= 0; b--) { acc += hist[b]; if (acc >= n * 0.005) { p = (b + 1) / 1000; break; } }
+  if (p < 0.003) return 1; // silence: do not amplify hiss
+  return Math.min(12, Math.max(1, 0.5 / p));
 }
 
-/** Encode an arbitrary [fromSec, toSec] window of full PCM to MP3. */
-export function encodePcmRange(pcm: Int16Array, fromSec: number, toSec: number): Promise<Blob> {
-  const a = Math.max(0, Math.floor(fromSec * TARGET_RATE));
-  const b = Math.min(pcm.length, Math.ceil(toSec * TARGET_RATE));
-  return encodePcm(pcm.subarray(a, Math.max(a + 1, b)));
-}
+/* ── Where is the voice? ───────────────────────────────────────────────────── */
 
-/** Rough RMS energy of a PCM window (0..~32767). */
-export function rangeRms(pcm: Int16Array, fromSec: number, toSec: number): number {
-  const a = Math.max(0, Math.floor(fromSec * TARGET_RATE));
-  const b = Math.min(pcm.length, Math.ceil(toSec * TARGET_RATE));
-  if (b <= a) return 0;
-  const step = Math.max(1, Math.floor((b - a) / 4000));
-  let sum = 0, n = 0;
-  for (let i = a; i < b; i += step) { const v = pcm[i]; sum += v * v; n++; }
-  return n ? Math.sqrt(sum / n) : 0;
-}
-
-/* ── Voice-activity detection ────────────────────────────────────────────── */
-
-const FRAME_MS = 20;
-/** The noise floor is estimated over blocks this long, not over the whole file. */
-const VAD_BLOCK_SECONDS = 10;
-
-export interface VadOptions {
-  /** Enter-speech threshold as a multiple of the local noise floor. */
-  enterRatio?: number;
-  /** Stay-in-speech threshold (hysteresis), as a fraction of the enter level. */
-  exitFraction?: number;
-  /** Absolute floor so digital silence and room tone never register. */
-  absoluteFloor?: number;
-  /** Pad added to each side of a detected region, in seconds. */
-  padSec?: number;
-  /** Regions closer than this are merged. */
-  joinSec?: number;
-  /** Regions shorter than this are discarded. */
-  minSec?: number;
-}
-
-function percentile(sorted: Float32Array, p: number): number {
-  if (!sorted.length) return 0;
-  const i = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * p)));
-  return sorted[i];
-}
-
-/**
- * Detect every stretch that plausibly contains a voice.
- *
- * The noise floor is estimated PER 10-SECOND BLOCK rather than once for the
- * whole file. A single global threshold is what let quiet voice-over go
- * undetected in a video that also contains loud music: the loud sections drag
- * the global floor up until the quiet speech sits below it, so that stretch was
- * never even checked for a caption.
- *
- * Two guards keep the local floor honest:
- *   • it can never fall below `absoluteFloor` (a block of pure silence must not
- *     look like speech), and
- *   • the enter threshold is capped at the block's own 60th percentile (a block
- *     that is ENTIRELY speech must not raise the bar above its own level).
- *
- * Tuned to be SENSITIVE rather than precise: a false positive costs one cheap
- * re-transcription; a false negative is the bug being fixed.
- */
-export function speechRegions(
-  pcm: Int16Array,
-  sampleRate = TARGET_RATE,
-  opts: VadOptions = {}
-): Span[] {
-  const {
-    enterRatio = 2.2,
-    exitFraction = 0.6,
-    absoluteFloor = 90,
-    padSec = 0.25,
-    joinSec = 0.4,
-    minSec = 0.25,
-  } = opts;
-
-  const frame = Math.max(1, Math.round((sampleRate * FRAME_MS) / 1000));
-  const nFrames = Math.floor(pcm.length / frame);
-  if (nFrames < 2) return pcm.length ? [[0, pcm.length / sampleRate]] : [];
-
-  const energy = new Float32Array(nFrames);
-  for (let f = 0; f < nFrames; f++) {
-    const a = f * frame;
+export function frameEnergy(pcm: Int16Array): Float32Array {
+  const n = Math.floor(pcm.length / FRAME);
+  const e = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
     let sum = 0;
-    for (let i = a; i < a + frame; i++) { const v = pcm[i]; sum += v * v; }
-    energy[f] = Math.sqrt(sum / frame);
+    for (let i = f * FRAME, end = i + FRAME; i < end; i++) sum += pcm[i] * pcm[i];
+    e[f] = Math.sqrt(sum / FRAME);
   }
-
-  // Per-block enter/exit thresholds.
-  const blockFrames = Math.max(1, Math.round((VAD_BLOCK_SECONDS * 1000) / FRAME_MS));
-  const nBlocks = Math.max(1, Math.ceil(nFrames / blockFrames));
-  const enterOf = new Float32Array(nBlocks);
-  const exitOf = new Float32Array(nBlocks);
-  for (let b = 0; b < nBlocks; b++) {
-    const a0 = b * blockFrames;
-    const a1 = Math.min(nFrames, a0 + blockFrames);
-    const block = Float32Array.from(energy.subarray(a0, a1)).sort();
-    const p20 = percentile(block, 0.2);
-    const p60 = percentile(block, 0.6);
-    const raw = Math.max(p20 * enterRatio, absoluteFloor);
-    const ceiling = Math.max(p60, absoluteFloor);
-    const enter = Math.min(raw, ceiling);
-    enterOf[b] = enter;
-    exitOf[b] = Math.max(enter * exitFraction, absoluteFloor * 0.6);
-  }
-
-  const raw: Span[] = [];
-  let inSpeech = false;
-  let startF = 0;
-  for (let f = 0; f < nFrames; f++) {
-    const b = Math.min(nBlocks - 1, Math.floor(f / blockFrames));
-    const e = energy[f];
-    if (!inSpeech && e >= enterOf[b]) { inSpeech = true; startF = f; }
-    else if (inSpeech && e < exitOf[b]) {
-      inSpeech = false;
-      raw.push([(startF * frame) / sampleRate, ((f + 1) * frame) / sampleRate]);
-    }
-  }
-  if (inSpeech) raw.push([(startF * frame) / sampleRate, (nFrames * frame) / sampleRate]);
-
-  const totalSec = pcm.length / sampleRate;
-  const padded: Span[] = raw.map(
-    ([a, b]) => [Math.max(0, a - padSec), Math.min(totalSec, b + padSec)] as Span
-  );
-
-  const merged: Span[] = [];
-  for (const s of padded.sort((x, y) => x[0] - y[0])) {
-    const last = merged[merged.length - 1];
-    if (last && s[0] <= last[1] + joinSec) last[1] = Math.max(last[1], s[1]);
-    else merged.push([s[0], s[1]]);
-  }
-  return merged.filter(([a, b]) => b - a >= minSec);
+  return e;
 }
 
 /**
- * The speech spans that fall inside [from, to], expressed in the window's OWN
- * time base (0 = window start) — the form the transcription route expects.
+ * Stretches that plausibly contain a voice. The noise floor is measured per
+ * 10 s, so quiet speech in a video that also has loud music is still found.
+ * Deliberately generous: a false positive costs a fraction of a second of
+ * audio, a false negative costs a caption.
  */
-export function spansInWindow(speech: Span[], from: number, to: number): Span[] {
+export function speechRegions(pcm: Int16Array, energy = frameEnergy(pcm)): Span[] {
+  const n = energy.length;
+  if (n < 2) return pcm.length ? [[0, pcm.length / RATE]] : [];
+  const BLOCK = 500, FLOOR = 90;
+  const enter: number[] = [];
+  for (let b = 0; b * BLOCK < n; b++) {
+    const s = Float32Array.from(energy.subarray(b * BLOCK, Math.min(n, (b + 1) * BLOCK))).sort();
+    const at = (p: number) => s[Math.min(s.length - 1, Math.floor(s.length * p))];
+    enter.push(Math.min(Math.max(at(0.2) * 2.2, FLOOR), Math.max(at(0.6), FLOOR)));
+  }
+  const raw: Span[] = [];
+  let on = -1;
+  for (let f = 0; f <= n; f++) {
+    const th = enter[Math.min(enter.length - 1, Math.floor(f / BLOCK))];
+    const e = f < n ? energy[f] : 0;
+    if (on < 0 && e >= th) on = f;
+    else if (on >= 0 && (f === n || e < Math.max(th * 0.6, FLOOR * 0.6))) { raw.push([on * 0.02, f * 0.02]); on = -1; }
+  }
+  const total = pcm.length / RATE;
   const out: Span[] = [];
-  for (const [s, e] of speech) {
-    if (e <= from) continue;
-    if (s >= to) break;
-    const a = Math.max(from, s) - from;
-    const b = Math.min(to, e) - from;
-    if (b - a > 0.02) out.push([Number(a.toFixed(2)), Number(b.toFixed(2))]);
+  for (const [a, b] of raw) {
+    const s = Math.max(0, a - 0.2), e = Math.min(total, b + 0.2);
+    const last = out[out.length - 1];
+    if (last && s <= last[1] + 0.3) last[1] = Math.max(last[1], e); else out.push([s, e]);
+  }
+  return out.filter(([a, b]) => b - a >= 0.45);
+}
+
+export function spansInWindow(speech: Span[], from: number, to: number): Span[] {
+  return speech
+    .filter(([a, b]) => b > from && a < to)
+    .map(([a, b]) => [Number((Math.max(a, from) - from).toFixed(2)), Number((Math.min(b, to) - from).toFixed(2))] as Span)
+    .filter(([a, b]) => b - a > 0.02);
+}
+
+/* ── Cutting ───────────────────────────────────────────────────────────────── */
+
+export interface AudioWindow {
+  /** What this window is responsible for, in video time. */
+  from: number;
+  to: number;
+  /** Audio actually sent (a touch wider so no consonant is clipped). */
+  audioFrom: number;
+  audioTo: number;
+}
+
+/**
+ * Split into windows no longer than `maxSec`, cutting in the longest pause
+ * available. If somebody talks (or music plays) without a pause, cut at the
+ * quietest moment and overlap slightly; the merge step removes the repeat.
+ */
+export function planWindows(totalSec: number, speech: Span[], energy: Float32Array, maxSec: number): AudioWindow[] {
+  if (!speech.length || totalSec <= 0) return [];
+  const PAD = 0.25, HARD_PAD = 0.7;
+  const maxOwn = maxSec - HARD_PAD * 2;
+  const out: AudioWindow[] = [];
+  let cursor = Math.max(0, speech[0][0] - PAD);
+  const end = Math.min(totalSec, speech[speech.length - 1][1] + PAD);
+  let hardStart = false;
+
+  while (cursor < end - 0.05) {
+    // Skip any silence sitting in front of us.
+    const nextSpeech = speech.find(([, b]) => b > cursor);
+    if (!nextSpeech) break;
+    if (nextSpeech[0] - PAD > cursor) { cursor = nextSpeech[0] - PAD; hardStart = false; }
+
+    // Pauses we could cut in, up to the size limit.
+    const limit = cursor + maxOwn;
+    let cut = Math.min(end, limit), hardEnd = cut < end;
+    let best = -1;
+    const inside = speech.filter(([a, b]) => b > cursor && a < limit);
+    for (let i = 0; i < inside.length; i++) {
+      const gapA = inside[i][1];
+      const gapB = speech.find(([a]) => a >= gapA)?.[0] ?? end;
+      if (gapA > limit) continue;
+      const gap = gapB - gapA;
+      const isLong = gap > 2.5;                       // always worth cutting: the silence is free
+      const filled = (gapA - cursor) / maxOwn;
+      if (!isLong && filled < 0.45) continue;          // too early, would waste context
+      const score = gap + filled * 0.8 + (isLong ? 5 - filled : 0);
+      if (score > best) { best = score; cut = Math.min(limit, gapA + Math.min(PAD, gap / 2)); hardEnd = false; }
+      if (isLong) break;
+    }
+    if (end <= limit && best < 5) { cut = end; hardEnd = false; }
+    if (hardEnd) {
+      // No pause: quietest 0.2 s in the last 40 % of the window.
+      const a = Math.floor((cursor + maxOwn * 0.6) * 50), b = Math.min(energy.length - 10, Math.floor(limit * 50));
+      let min = Infinity;
+      for (let f = a; f < b; f++) {
+        let s = 0; for (let k = 0; k < 10; k++) s += energy[f + k];
+        if (s < min) { min = s; cut = (f + 5) / 50; }
+      }
+    }
+    if (cut <= cursor + 0.05) cut = Math.min(end, limit);
+    out.push({
+      from: cursor, to: cut,
+      audioFrom: Math.max(0, cursor - (hardStart ? HARD_PAD : 0.1)),
+      audioTo: Math.min(totalSec, cut + (hardEnd ? HARD_PAD : 0.1)),
+    });
+    cursor = cut; hardStart = hardEnd;
   }
   return out;
 }
 
-/* ── Extraction ──────────────────────────────────────────────────────────── */
+/* ── Decode ────────────────────────────────────────────────────────────────── */
 
-const isLastWindow = (c: number, total: number) => c === total - 1;
+export interface ExtractedAudio { pcm: Int16Array; durationSec: number; speech: Span[]; energy: Float32Array }
 
-export interface WindowPlan {
-  index: number;
-  /** sample range of the audio actually sent to the models */
-  fromSample: number;
-  toSample: number;
-  offsetSec: number;
-  durationSec: number;
-  windowStartSec: number;
-  windowEndSec: number;
-  audioEndSec: number;
-  isFirst: boolean;
-  isLast: boolean;
-}
-
-/**
- * Pure windowing maths, exported so it can be unit-tested without a browser.
- *
- * The invariant that matters: every window's AUDIO must extend past BOTH ends of
- * the range that window owns (except at the very start and end of the media).
- * When it did not, a word straddling a boundary was clipped mid-syllable in the
- * window that owned it and discarded as "not mine" by the next one.
- */
-export function planWindows(
-  totalSamples: number,
-  sampleRate: number,
-  windowSeconds: number,
-  overlapSeconds = OVERLAP_SECONDS
-): WindowPlan[] {
-  const windowFrames = windowSeconds * sampleRate;
-  const overlapFrames = overlapSeconds * sampleRate;
-  const totalSec = totalSamples / sampleRate;
-  const total = Math.max(1, Math.ceil(totalSamples / windowFrames));
-  const plans: WindowPlan[] = [];
-  for (let c = 0; c < total; c++) {
-    const isLast = isLastWindow(c, total);
-    const fromSample = Math.max(0, c * windowFrames - (c > 0 ? overlapFrames : 0));
-    const toSample = Math.min((c + 1) * windowFrames + (isLast ? 0 : overlapFrames), totalSamples);
-    plans.push({
-      index: c,
-      fromSample,
-      toSample,
-      offsetSec: fromSample / sampleRate,
-      durationSec: (toSample - fromSample) / sampleRate,
-      windowStartSec: c === 0 ? 0 : c * windowSeconds,
-      windowEndSec: isLast ? Math.max(totalSec, (c + 1) * windowSeconds) : (c + 1) * windowSeconds,
-      audioEndSec: toSample / sampleRate,
-      isFirst: c === 0,
-      isLast,
-    });
-  }
-  return plans;
-}
-
-export async function extractAudioChunks(
-  file: File,
-  onProgress?: (label: string) => void
-): Promise<ExtractResult> {
-  onProgress?.('Reading file…');
-  const arrayBuf = await file.arrayBuffer();
-
-  onProgress?.('Decoding audio…');
+export async function extractAudio(file: Blob, onProgress?: (label: string) => void): Promise<ExtractedAudio> {
+  onProgress?.('Reading audio…');
   const AC = (window.AudioContext || (window as any).webkitAudioContext) as typeof AudioContext;
-  // Decode directly AT 16 kHz: decodeAudioData resamples to the context's rate,
-  // so we never hold full-rate PCM in memory.
   let ctx: AudioContext;
-  try { ctx = new AC({ sampleRate: TARGET_RATE }); } catch { ctx = new AC(); }
-  let decoded: AudioBuffer;
-  try {
-    decoded = await ctx.decodeAudioData(arrayBuf);
-  } finally {
-    ctx.close().catch(() => {});
-  }
+  // Decoding straight to 16 kHz lets the browser resample properly and uses a
+  // third of the memory. Old Safari refuses the option, hence the fallback.
+  try { ctx = new AC({ sampleRate: RATE }); } catch { ctx = new AC(); }
+  let buf: AudioBuffer;
+  try { buf = await ctx.decodeAudioData(await file.arrayBuffer()); } finally { ctx.close().catch(() => {}); }
 
-  onProgress?.('Preparing audio…');
-  const ch0 = decoded.getChannelData(0);
-  let mono: Float32Array;
-  if (decoded.numberOfChannels === 1) {
-    mono = ch0;
-  } else {
-    const ch1 = decoded.getChannelData(1);
-    mono = new Float32Array(ch0.length);
-    for (let i = 0; i < ch0.length; i++) mono[i] = (ch0[i] + ch1[i]) / 2;
+  if (buf.sampleRate !== RATE) {
+    const off = new OfflineAudioContext(1, Math.ceil(buf.duration * RATE), RATE);
+    const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
+    buf = await off.startRendering();
   }
-  if (decoded.sampleRate !== TARGET_RATE) {
-    // Anti-aliased downsample. Point-sampling (`mono[Math.floor(i * ratio)]`)
-    // folds everything above 8 kHz back into the speech band as noise, which
-    // makes the models mis-hear words. Averaging over each source span is a
-    // crude but effective low-pass and costs nothing.
-    const ratio = decoded.sampleRate / TARGET_RATE;
-    const outLen = Math.floor(mono.length / ratio);
-    const out = new Float32Array(outLen);
-    if (ratio > 1) {
-      for (let i = 0; i < outLen; i++) {
-        const a = Math.floor(i * ratio);
-        const b = Math.min(mono.length, Math.floor((i + 1) * ratio));
-        let sum = 0;
-        for (let j = a; j < b; j++) sum += mono[j];
-        out[i] = b > a ? sum / (b - a) : mono[Math.min(a, mono.length - 1)];
-      }
-    } else {
-      for (let i = 0; i < outLen; i++) out[i] = mono[Math.min(mono.length - 1, Math.floor(i * ratio))];
-    }
-    mono = out;
+  const mono = new Float32Array(buf.length);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels;
   }
-
-  // Float32 [-1,1] → Int16 PCM
+  const g = levelGain(mono);
   const pcm = new Int16Array(mono.length);
-  for (let i = 0; i < mono.length; i++) {
-    const s = Math.max(-1, Math.min(1, mono[i]));
-    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-
-  const totalSec = pcm.length / TARGET_RATE;
-  const windowSeconds = totalSec > LONG_VIDEO_SECONDS ? LONG_WINDOW_SECONDS : WINDOW_SECONDS;
-  const plans = planWindows(pcm.length, TARGET_RATE, windowSeconds);
-  const chunks: AudioChunk[] = [];
-
-  for (const p of plans) {
-    if (p.index === 0 || p.index % 5 === 0) {
-      onProgress?.(plans.length > 1 ? `Encoding audio ${p.index + 1}/${plans.length}…` : 'Encoding audio…');
-    }
-    chunks.push({
-      blob: await encodePcm(pcm.subarray(p.fromSample, p.toSample), 0),
-      offsetSec: p.offsetSec,
-      durationSec: p.durationSec,
-      windowStartSec: p.windowStartSec,
-      windowEndSec: p.windowEndSec,
-      audioEndSec: p.audioEndSec,
-      isFirst: p.isFirst,
-      isLast: p.isLast,
-    });
-    if (p.index % 8 === 7) await new Promise((r) => setTimeout(r, 0)); // keep the UI alive
-  }
-  return { chunks, pcm, sampleRate: TARGET_RATE, durationSec: totalSec, windowSeconds };
+  for (let i = 0; i < mono.length; i++) pcm[i] = Math.max(-1, Math.min(1, mono[i] * g)) * 0x7fff;
+  const energy = frameEnergy(pcm);
+  return { pcm, durationSec: pcm.length / RATE, speech: speechRegions(pcm, energy), energy };
 }

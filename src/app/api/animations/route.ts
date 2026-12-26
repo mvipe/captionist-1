@@ -24,7 +24,8 @@ export async function GET(req: NextRequest) {
 }
 
 /**
- * Stores a user-authored caption animation.
+ * Stores a caption animation the user imported (Premiere, After Effects, Lottie
+ * or CSS — the browser has already turned it into @keyframes).
  * Body: { name, css, keyframe?, duration? } — `css` is the raw contents of the
  * uploaded .css file. It is sanitised server-side as well as client-side so a
  * crafted request can't put arbitrary CSS in front of other users.

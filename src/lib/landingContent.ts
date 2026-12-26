@@ -2,22 +2,19 @@ import {
   DEFAULT_TESTIMONIALS,
   DEFAULT_CREATORS,
   DEMO_LANGUAGES,
-  DEFAULT_TEMPLATE_VIDEOS,
   type DemoLanguage,
-  type TemplateVideo,
 } from './landingDefaults';
 import type { Testimonial, Creator } from '@/types';
 
 /**
  * Safely loads admin-managed landing content from Firestore.
- * Returns baked-in defaults whenever Firebase isn't configured/seeded,
- * so the marketing site always renders.
+ * Language videos fall back to the bundled clips; reviews and creators are
+ * shown only when real ones have been added.
  */
 export async function getLandingContent(): Promise<{
   testimonials: Testimonial[];
   creators: Creator[];
   languages: DemoLanguage[];
-  templateVideos: TemplateVideo[];
 }> {
   try {
     const { adminDb } = await import('./firebaseAdmin');
@@ -47,14 +44,12 @@ export async function getLandingContent(): Promise<{
       testimonials,
       creators,
       languages: mergeLanguages(videos),
-      templateVideos: mergeTemplates(videos),
     };
   } catch {
     return {
       testimonials: DEFAULT_TESTIMONIALS,
       creators: DEFAULT_CREATORS,
       languages: DEMO_LANGUAGES,
-      templateVideos: DEFAULT_TEMPLATE_VIDEOS,
     };
   }
 }
@@ -77,12 +72,4 @@ function mergeLanguages(videos: any[]): DemoLanguage[] {
     map.set(v.language, cur);
   }
   return [...map.values()].filter((l) => l.single || l.native || l.roman);
-}
-
-/** Admin `section: "templates"` videos, or the bundled defaults. */
-function mergeTemplates(videos: any[]): TemplateVideo[] {
-  const t = videos
-    .filter((v) => v.section === 'templates' && v.videoUrl)
-    .map((v) => ({ title: v.title || '', videoUrl: v.videoUrl, posterUrl: v.posterUrl || undefined }));
-  return t.length ? t : DEFAULT_TEMPLATE_VIDEOS;
 }

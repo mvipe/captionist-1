@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/session';
 import { adminDb } from '@/lib/firebaseAdmin';
+import { isOwnStorageUrl } from '@/lib/storageUrl';
 
 export const runtime = 'nodejs';
 
@@ -19,10 +20,7 @@ export async function POST(req: NextRequest) {
   try {
     const { name, url } = await req.json();
     if (!name || !url) return NextResponse.json({ error: 'name and url are required' }, { status: 400 });
-    const looksLikeFirebase = String(url).startsWith('https://firebasestorage.googleapis.com/');
-    const ownsPath = String(url).includes(encodeURIComponent(`captionist/${user.uid}/`)) ||
-      String(url).includes(`captionist%2F${user.uid}%2F`);
-    if (!looksLikeFirebase || !ownsPath) return NextResponse.json({ error: 'Invalid font URL' }, { status: 400 });
+    if (!isOwnStorageUrl(url, user.uid)) return NextResponse.json({ error: 'Invalid font URL' }, { status: 400 });
     const doc = { uid: user.uid, name: String(name).slice(0, 50).replace(/['"<>]/g, ''), url, createdAt: Date.now() };
     const ref = await adminDb.collection(COL).add(doc);
     return NextResponse.json({ font: { id: ref.id, ...doc } });

@@ -98,7 +98,7 @@ export default function AdminCoupons() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-3xl font-extrabold">Coupons</h1>
+      <h1 className="page-title">Coupons</h1>
 
       {/* Create form */}
       <div className="surface p-6">

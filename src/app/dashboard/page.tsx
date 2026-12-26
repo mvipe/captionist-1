@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import Uploader from '@/components/dashboard/Uploader';
 import { ProjectCard } from '@/components/dashboard/ProjectCard';
@@ -43,11 +44,11 @@ export default function DashboardHome() {
   return (
     <div className="mx-auto w-full max-w-[1400px] space-y-8">
       <header>
-        <h1 className="text-2xl font-bold tracking-tight">
+        <h1 className="page-title">
           {firstName ? `Welcome back, ${firstName}` : 'Welcome back'}
         </h1>
-        <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>
-          Upload a video and get word-perfect captions in seconds.
+        <p className="page-sub">
+          Upload a video to caption it, or pick up where you left off.
         </p>
       </header>
 
@@ -56,13 +57,14 @@ export default function DashboardHome() {
       <section>
         <div className="mb-4 flex items-baseline justify-between gap-3">
           <h2 className="text-lg font-bold">
-            {query ? 'Search results' : 'Recent Videos'}
+            {query ? 'Search results' : 'Recent videos'}
             {!loading && (
               <span className="ml-2 text-sm font-medium" style={{ color: 'var(--text-muted)' }}>
                 {shown.length}
               </span>
             )}
           </h2>
+          {!query && projects.length > 8 && <Link href="/dashboard/projects" className="text-[15px] font-semibold" style={{ color: 'var(--accent)' }}>See all</Link>}
         </div>
 
         {loading ? (
@@ -84,7 +86,7 @@ export default function DashboardHome() {
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-5 md:grid-cols-3 xl:grid-cols-4">
-            {shown.map((p) => <ProjectCard key={p.id} project={p} />)}
+            {(query ? shown : shown.slice(0, 8)).map((p) => <ProjectCard key={p.id} project={p} onDeleted={(x) => setProjects((all) => all.filter((q) => q.id !== x))} />)}
           </div>
         )}
       </section>

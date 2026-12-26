@@ -63,7 +63,7 @@ const SCHEMAS: Record<string, { label: string; fields: Field[] }> = {
         key: 'section',
         label: 'Section',
         type: 'select',
-        options: ['language', 'templates', 'hero', 'testimonial'],
+        options: ['language'],
       },
       {
         key: 'language',
@@ -77,7 +77,6 @@ const SCHEMAS: Record<string, { label: string; fields: Field[] }> = {
         type: 'select',
         options: ['native', 'roman', 'single'],
       },
-      { key: 'title', label: 'Title (for "templates")', type: 'text', placeholder: 'e.g., Bold Pop' },
       { key: 'videoUrl', label: 'Video', type: 'text', placeholder: 'https://… or upload', accept: 'video/*' },
       { key: 'posterUrl', label: 'Poster image', type: 'text', accept: 'image/*' },
       { key: 'order', label: 'Order', type: 'number' },
@@ -138,11 +137,10 @@ export default function AdminContent() {
 
   const setField = (key: string, value: any) => setForm((f) => ({ ...f, [key]: value }));
 
-  // One-click: create the 9 default language demos (native/roman/single) and one
-  // template card per language as real Firestore rows, so admin can edit/remove
+  // One-click: create the 9 default language demos (native/roman/single) as real Firestore rows, so admin can edit/remove
   // every attribute. Videos point at the bundled /public/videos clips.
   const seedLandingDefaults = async () => {
-    if (!confirm('Add the 9 default language demos and 9 template cards as editable rows? You can change or delete any of them afterward.')) return;
+    if (!confirm('Add the 9 default language demos as editable rows? You can change or delete any of them afterward.')) return;
     setSeeding(true);
     try {
       const docs: Record<string, any>[] = [];
@@ -151,10 +149,6 @@ export default function AdminContent() {
         if (l.single) docs.push({ section: 'language', language: l.name, variant: 'single', videoUrl: l.single, order: o++ });
         if (l.native) docs.push({ section: 'language', language: l.name, variant: 'native', videoUrl: l.native, order: o++ });
         if (l.roman) docs.push({ section: 'language', language: l.name, variant: 'roman', videoUrl: l.roman, order: o++ });
-      }
-      let t = 1;
-      for (const l of DEMO_LANGUAGES) {
-        docs.push({ section: 'templates', title: l.name, videoUrl: (l.native ?? l.single) || '', order: t++ });
       }
       for (const d of docs) {
         await authFetch('/api/admin/content', {
@@ -206,6 +200,8 @@ export default function AdminContent() {
     const data: Record<string, any> = { ...form };
     schema.fields.forEach((f) => {
       if (f.type === 'number') data[f.key] = Number(data[f.key]) || 0;
+      // The first option looks chosen in the form, so it has to be saved too.
+      if (f.type === 'select' && !data[f.key]) data[f.key] = f.options?.[0];
     });
 
     const res = editingId
@@ -253,7 +249,7 @@ export default function AdminContent() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-3xl font-extrabold">Content</h1>
+      <h1 className="page-title">Content</h1>
 
       {/* Type tabs */}
       <div className="surface flex flex-wrap gap-1 p-1" style={{ background: 'var(--bg-soft)' }}>
@@ -273,9 +269,9 @@ export default function AdminContent() {
       {type === 'landingVideos' && (
         <div className="surface flex flex-wrap items-center justify-between gap-3 p-4" style={{ background: 'var(--bg-soft)' }}>
           <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
-            Rows here drive the landing page. Section <b style={{ color: 'var(--text)' }}>language</b> = the picker demos,
-            section <b style={{ color: 'var(--text)' }}>templates</b> = the Favourite Templates cards. Add the bundled
-            defaults to edit or remove any of them.
+            These videos play in both <b style={{ color: 'var(--text)' }}>Select your language</b> and{' '}
+            <b style={{ color: 'var(--text)' }}>All your favourite templates</b> on the landing page. Add the bundled
+            defaults to edit or remove any of them. Older rows marked “templates” are no longer shown and can be deleted.
           </p>
           <button
             onClick={seedLandingDefaults}

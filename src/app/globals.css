@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-sans: var(--font-anek), 'Nirmala UI', 'Noto Sans Devanagari', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-display: var(--font-sans);
 
   /* Light theme tokens */
@@ -99,6 +99,9 @@ body {
     @apply inline-flex items-center justify-center gap-2 rounded-lg px-6 py-3 font-semibold transition-all hover:opacity-80;
   }
 
+  .page-title { @apply text-[1.9rem] font-bold leading-tight tracking-tight; }
+  .page-sub { color: var(--text-muted); @apply mt-1 text-base; }
+
   .surface {
     background: var(--card);
     border: 1px solid var(--border);
@@ -125,14 +128,24 @@ body {
 @keyframes capPop { 0% { opacity: 0; transform: scale(.4) } 65% { opacity: 1; transform: scale(1.15) } 100% { opacity: 1; transform: scale(1) } }
 @keyframes capZoom { from { opacity: 0; transform: scale(1.7) } to { opacity: 1; transform: scale(1) } }
 @keyframes capScale { from { opacity: .3; transform: scale(.55) } to { opacity: 1; transform: scale(1) } }
-@keyframes capSlideX { from { opacity: 0; transform: translateX(-56px) } to { opacity: 1; transform: translateX(0) } }
-@keyframes capSlideY { from { opacity: 0; transform: translateY(48px) } to { opacity: 1; transform: translateY(0) } }
+@keyframes capSlideX { from { opacity: 0; transform: translateX(-1.2em) } to { opacity: 1; transform: translateX(0) } }
+@keyframes capSlideY { from { opacity: 0; transform: translateY(1em) } to { opacity: 1; transform: translateY(0) } }
 .cap-fade { animation: capFade .3s ease both }
 .cap-pop { animation: capPop .4s cubic-bezier(.2,1.4,.4,1) both }
 .cap-zoom { animation: capZoom .35s ease both }
 .cap-scale { animation: capScale .4s ease both }
 .cap-slide { animation: capSlideX .4s ease both }
 .cap-slideup { animation: capSlideY .4s ease both }
+@keyframes capDrop { 0% { opacity: 0; transform: translateY(-1.1em) } 60% { opacity: 1; transform: translateY(.14em) } 100% { opacity: 1; transform: translateY(0) } }
+@keyframes capBounce { 0% { opacity: 0; transform: translateY(.9em) } 40% { opacity: 1; transform: translateY(-.28em) } 70% { opacity: 1; transform: translateY(.1em) } 100% { opacity: 1; transform: translateY(0) } }
+@keyframes capSwing { 0% { opacity: 0; transform: rotate(-14deg) } 50% { opacity: 1; transform: rotate(7deg) } 78% { opacity: 1; transform: rotate(-3deg) } 100% { opacity: 1; transform: rotate(0) } }
+@keyframes capBlur { from { opacity: 0; filter: blur(.35em); transform: scale(1.08) } to { opacity: 1; filter: blur(0); transform: scale(1) } }
+@keyframes capStretch { from { opacity: 0; transform: scale(.2, 1.25) } to { opacity: 1; transform: scale(1, 1) } }
+.cap-drop { animation: capDrop .4s ease both }
+.cap-bounce { animation: capBounce .5s ease both }
+.cap-swing { animation: capSwing .5s ease both }
+.cap-blur { animation: capBlur .35s ease both }
+.cap-stretch { animation: capStretch .35s cubic-bezier(.2,1.4,.4,1) both }
 
 /* ── Timeline / caption-rail highlights ─────────────────────────────
    These are toggled with data-attributes by the playback loop instead of
@@ -203,26 +216,6 @@ body {
   color: var(--text);
 }
 
-/* ── Favourite-creators marquee (auto-scroll, Kalakar-style) ─────────────── */
-@keyframes marquee {
-  from { transform: translateX(0); }
-  to   { transform: translateX(-50%); }
-}
-.marquee-track {
-  display: flex;
-  width: max-content;
-  animation: marquee 34s linear infinite;
-}
-.marquee-group:hover .marquee-track {
-  animation-play-state: paused;
-}
-.marquee-mask {
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
-  mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
-}
-@media (prefers-reduced-motion: reduce) {
-  .marquee-track { animation: none; }
-}
 /* ═══════════════════════════════════════════════════════════════════════════
    UI POLISH PASS
    Native controls, surfaces and rails. Kept as CSS on the existing tokens so
@@ -394,47 +387,90 @@ header.ed-sticky {
 
 /* ═══════════════════════════════════════════════════════════════════════════
    LANDING PAGE
-   These three were REFERENCED by the landing components but never defined
-   anywhere, so the navbar rendered fully transparent, the hero had no
-   background treatment and the primary CTA had no glow. That missing layer is
-   why the page looked unfinished.
+   The one decoration is the caption box: a solid block with words that fill in
+   as they are spoken, exactly what the product makes. Everything else is quiet.
    ═══════════════════════════════════════════════════════════════════════════ */
+:root { --navbar-bg: rgba(255, 255, 255, 0.82); --lp-line: #dfe5ef; --lp-stage: #eaf0fb; }
+.dark { --navbar-bg: rgba(10, 10, 14, 0.78); --lp-line: #22232d; --lp-stage: #0d0e15; }
 
-/* Translucent navbar so `backdrop-blur` has something to blur against. */
-:root { --navbar-bg: rgba(255, 255, 255, 0.72); }
-.dark { --navbar-bg: rgba(14, 14, 19, 0.72); }
+html { scroll-behavior: smooth; scroll-padding-top: 96px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
-/* Hero: faint grid, masked to fade out, plus an accent bloom behind the title. */
-.hero-grid-overlay {
-  background-image:
-    linear-gradient(to right, color-mix(in srgb, var(--border) 70%, transparent) 1px, transparent 1px),
-    linear-gradient(to bottom, color-mix(in srgb, var(--border) 70%, transparent) 1px, transparent 1px);
-  background-size: 56px 56px;
-  -webkit-mask-image: radial-gradient(ellipse 70% 65% at 50% 0%, #000 35%, transparent 78%);
-  mask-image: radial-gradient(ellipse 70% 65% at 50% 0%, #000 35%, transparent 78%);
+.lp-wrap { @apply mx-auto w-full max-w-[1200px] px-5 sm:px-8; }
+.lp-section { padding-block: clamp(4.5rem, 9vw, 8rem); }
+.lp-h1 {
+  font-size: clamp(2.9rem, 8.2vw, 6.4rem);
+  font-weight: 700;
+  font-stretch: 88%;
+  line-height: 0.98;
+  letter-spacing: -0.025em;
 }
-.hero-grid-overlay::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(ellipse 45% 38% at 50% 8%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%);
-  pointer-events: none;
+.lp-h2 {
+  font-size: clamp(2.1rem, 4.6vw, 3.5rem);
+  font-weight: 700;
+  font-stretch: 92%;
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
 }
+.lp-h3 {
+  font-size: clamp(1.6rem, 2.7vw, 2.15rem);
+  font-weight: 700;
+  font-stretch: 95%;
+  line-height: 1.12;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.lp-lead { color: var(--text-muted); font-size: clamp(1.05rem, 1.5vw, 1.25rem); line-height: 1.5; text-wrap: pretty; }
 
-/* Primary CTA glow. */
-.shadow-glow {
-  box-shadow: 0 0 46px -8px var(--accent), 0 12px 40px -14px rgba(0, 0, 0, 0.45);
+/* Caption box */
+.cap-box {
+  display: inline-block;
+  background: var(--text);
+  border-radius: 0.17em;
+  padding: 0.04em 0.26em 0.06em;
+  overflow: hidden;
+  white-space: nowrap;
+  vertical-align: bottom;
+  transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.shadow-glow:hover {
-  box-shadow: 0 0 60px -6px var(--accent), 0 14px 46px -14px rgba(0, 0, 0, 0.5);
+.cap-fill {
+  display: inline-block;
+  line-height: 1.42;
+  background: linear-gradient(90deg, var(--bg) 0 50%, color-mix(in srgb, var(--bg) 34%, var(--text)) 50% 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: capFill 0.8s linear 0.15s both;
 }
+.cap-fill[dir='rtl'] { animation-direction: reverse; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 34%, var(--text)) 0 50%, var(--bg) 50% 100%); background-size: 200% 100%; }
+@keyframes capFill { from { background-position: 100% 0; } to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .cap-fill { animation: none; background: none; color: var(--bg); } .cap-box { transition: none; } }
 
-/* Section rhythm + headings on the landing page */
-.section-title {
-  @apply text-3xl font-bold tracking-tight md:text-4xl;
+/* Product frame */
+.lp-frame {
+  border: 1px solid var(--lp-line);
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--editor-bg);
+  box-shadow: 0 40px 90px -50px rgba(15, 30, 70, 0.45);
 }
-.section-sub {
-  color: var(--text-muted);
-  @apply mx-auto mt-3 max-w-2xl text-base;
+.dark .lp-frame { box-shadow: 0 50px 120px -60px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.03); }
+
+.lp-chip {
+  border: 1px solid var(--lp-line);
+  color: var(--text);
+  @apply inline-flex items-center gap-2 rounded-full px-4 py-2 text-[15px] font-medium transition-colors;
 }
+.lp-chip:hover { border-color: var(--text-muted); }
+.lp-chip[aria-pressed='true'], .lp-chip[aria-selected='true'] { background: var(--text); border-color: var(--text); color: var(--bg); }
+
+.fade-x {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+.no-bar { scrollbar-width: none; }
+.no-bar::-webkit-scrollbar { display: none; }
+[data-name][data-front] { background: var(--text); color: var(--bg); }
+@media (prefers-reduced-motion: no-preference) { .creator:hover [data-name] { background: var(--text); color: var(--bg); } }

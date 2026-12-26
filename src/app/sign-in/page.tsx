@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import toast from 'react-hot-toast';
@@ -29,7 +30,12 @@ export default function SignInPage() {
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
 
-  const go = () => router.push('/dashboard');
+  // Back to where they were headed (for example the plan they picked), but only
+  // to a page on this site.
+  const go = () => {
+    const next = new URLSearchParams(window.location.search).get('next') || '';
+    router.push(/^\/(?![\/\\])/.test(next) ? next : '/dashboard');
+  };
 
   /**
    * Read an API response safely. A misconfigured server can answer with an HTML
@@ -135,35 +141,26 @@ export default function SignInPage() {
 
   return (
     <main className="grid min-h-screen lg:grid-cols-2">
-      {/* Left brand panel */}
-      <div className="relative hidden items-center justify-center overflow-hidden lg:flex" style={{ background: 'var(--bg-soft)' }}>
-        <div
-          className="pointer-events-none absolute inset-0 bg-grid [mask-image:radial-gradient(ellipse_at_center,black,transparent_70%)]"
-          style={{ backgroundSize: '40px 40px' }}
-        />
-        <div className="relative max-w-md px-10">
-          <Logo className="!text-3xl" />
-          <h2 className="mt-8 text-4xl font-extrabold leading-tight">
-            Captioning made by <span className="gradient-text">Desi Creators</span>, for Desi Creators
-          </h2>
-          <p className="mt-4" style={{ color: 'var(--text-muted)' }}>
-            Up to 97% accuracy across all major desi languages. Sign in to start captioning.
-          </p>
-        </div>
+      {/* Left: the product at work */}
+      <div className="relative hidden overflow-hidden lg:block" style={{ background: '#0b0c12' }}>
+        <video src="/videos/preview/hindi-landing-roman.mp4" poster="/videos/preview/hindi-landing-roman.jpg" autoPlay muted loop playsInline className="h-full w-full object-cover motion-reduce:hidden" />
+        <div className="absolute inset-0" style={{ background: 'linear-gradient(180deg, rgba(6,7,12,.82), rgba(6,7,12,.5) 22%, rgba(6,7,12,0) 48%)' }} />
+        <Link href="/" className="dark absolute left-10 top-9" aria-label="YesEditor home"><Logo /></Link>
+        <p className="lp-h3 absolute left-10 right-10 top-24 max-w-[16ch] text-white">Made by desi creators, for desi creators</p>
       </div>
 
       {/* Right form */}
       <div className="flex items-center justify-center px-6 py-12">
         <div className="w-full max-w-sm">
           <div className="mb-6 flex items-center justify-between lg:hidden">
-            <Logo />
+            <Link href="/" aria-label="YesEditor home"><Logo /></Link>
             <ThemeToggle />
           </div>
           <div className="mb-8 hidden justify-end lg:flex">
             <ThemeToggle />
           </div>
 
-          <h1 className="text-2xl font-bold">{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
+          <h1 className="text-3xl font-bold tracking-tight">{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
           <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>
             {mode === 'login' ? 'Log in to continue' : 'Sign up to get started'}
           </p>
@@ -194,9 +191,12 @@ export default function SignInPage() {
             {method === 'phone' ? (
               <>
                 <div className="flex gap-2">
-                  <span className="grid place-items-center rounded-xl border px-3 text-sm" style={{ borderColor: 'var(--border)' }}>🇮🇳 +91</span>
+                  <span className="grid shrink-0 place-items-center whitespace-nowrap rounded-xl border px-3 text-[15px]" style={{ borderColor: 'var(--border)' }}>+91</span>
                   <input
                     className="input"
+                    type="tel"
+                    inputMode="numeric"
+                    autoComplete="tel-national"
                     placeholder="Phone number"
                     value={phone}
                     disabled={otpSent}
@@ -207,7 +207,7 @@ export default function SignInPage() {
                   <input className="input" placeholder="Email (optional)" value={email} onChange={(e) => setEmail(e.target.value)} />
                 )}
                 {otpSent && (
-                  <input className="input tracking-[0.5em]" placeholder="Enter OTP" value={otp} onChange={(e) => setOtp(e.target.value)} />
+                  <input className="input tracking-[0.5em]" inputMode="numeric" autoComplete="one-time-code" placeholder="Enter OTP" value={otp} onChange={(e) => setOtp(e.target.value)} />
                 )}
                 <button onClick={otpSent ? verifyOtp : sendOtp} disabled={loading} className="btn-primary w-full">
                   {loading ? <Loader2 className="animate-spin" size={18} /> : <>{otpSent ? 'Verify & continue' : 'Send OTP'} <ArrowRight size={16} /></>}
@@ -228,11 +228,6 @@ export default function SignInPage() {
               </>
             )}
           </div>
-
-          <div className="my-5 flex items-center gap-3 text-xs" style={{ color: 'var(--text-muted)' }}>
-            <div className="h-px flex-1" style={{ background: 'var(--border)' }} /> OR <div className="h-px flex-1" style={{ background: 'var(--border)' }} />
-          </div>
-
 
           <p className="mt-6 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
             {mode === 'login' ? "Don't have an account?" : 'Already have an account?'}{' '}

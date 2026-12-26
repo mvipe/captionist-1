@@ -34,8 +34,8 @@ export default function ProjectsPage() {
   return (
     <div className="mx-auto w-full max-w-[1400px]">
       <header className="mb-6">
-        <h1 className="text-2xl font-bold tracking-tight">Recent Projects</h1>
-        <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>
+        <h1 className="page-title">Projects</h1>
+        <p className="page-sub">
           Every video you have captioned.
         </p>
       </header>
@@ -53,14 +53,9 @@ export default function ProjectsPage() {
           <p className="mt-3 font-medium">{query ? 'No projects match that search' : 'No projects yet'}</p>
         </div>
       ) : (
-        <>
           <div className="grid grid-cols-2 gap-5 md:grid-cols-3 xl:grid-cols-4">
-            {shown.map((p) => <ProjectCard key={p.id} project={p} />)}
+            {shown.map((p) => <ProjectCard key={p.id} project={p} onDeleted={(x) => setProjects((all) => all.filter((q) => q.id !== x))} />)}
           </div>
-          <p className="mt-12 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-            You&apos;ve reached the end
-          </p>
-        </>
       )}
     </div>
   );

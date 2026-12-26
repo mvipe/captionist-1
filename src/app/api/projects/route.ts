@@ -2,61 +2,41 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/session';
 import { adminDb } from '@/lib/firebaseAdmin';
 import { COLLECTIONS } from '@/lib/collections';
+import { isOwnStorageUrl } from '@/lib/storageUrl';
+import { cleanSegments, packEditor } from '@/lib/projectDoc';
+import { FieldValue } from 'firebase-admin/firestore';
 
 export async function GET(req: NextRequest) {
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
-  const snap = await adminDb
-    .collection(COLLECTIONS.projects)
-    .where('uid', '==', user.uid)
-    .orderBy('createdAt', 'desc')
-    .limit(50)
-    .get();
-
-  const projects = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  return NextResponse.json({ projects });
+  // Only what the cards show. This used to download every caption of all 50 projects.
+  const snap = await adminDb.collection(COLLECTIONS.projects).where('uid', '==', user.uid).orderBy('createdAt', 'desc').limit(60)
+    .select('uid', 'title', 'videoUrl', 'thumbnailUrl', 'language', 'status', 'durationSeconds', 'media', 'createdAt', 'updatedAt').get();
+  return NextResponse.json({ projects: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
 }
 
-/** Create a project from a client-merged transcript (large-video chunked flow). */
 export async function POST(req: NextRequest) {
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
   try {
-    const { title, videoUrl, language, transcript, durationSeconds } = await req.json();
-    if (!videoUrl || !transcript?.segments?.length) {
-      return NextResponse.json({ error: 'videoUrl and transcript.segments are required' }, { status: 400 });
-    }
-    const looksLikeFirebase = String(videoUrl).startsWith('https://firebasestorage.googleapis.com/');
-    const ownsPath = String(videoUrl).includes(encodeURIComponent(`captionist/${user.uid}/`)) ||
-      String(videoUrl).includes(`captionist%2F${user.uid}%2F`);
-    if (!looksLikeFirebase || !ownsPath) {
-      return NextResponse.json({ error: 'Invalid video URL' }, { status: 400 });
-    }
-
-    const ref = adminDb.collection(COLLECTIONS.projects).doc();
+    const b = await req.json();
+    if (!isOwnStorageUrl(b.videoUrl, user.uid)) return NextResponse.json({ error: 'Invalid video URL' }, { status: 400 });
+    if (b.thumbnailUrl && !isOwnStorageUrl(b.thumbnailUrl, user.uid)) return NextResponse.json({ error: 'Invalid thumbnail URL' }, { status: 400 });
     const now = Date.now();
+    const bytes = Math.max(0, Math.min(2e9, Number(b.sizeBytes) || 0));
     const project = {
-      uid: user.uid,
-      title: title || 'Untitled',
-      videoUrl,
-      language: language || 'unknown',
-      status: 'ready' as const,
-      transcript: {
-        text: transcript.segments.map((s: any) => s.text).join(' '),
-        segments: transcript.segments.map((s: any, i: number) => ({
-          id: i, start: Number(s.start) || 0, end: Number(s.end) || 0, text: String(s.text || '').trim(),
-        })).filter((s: any) => s.text),
-      },
-      durationSeconds: Number(durationSeconds) || 0,
-      createdAt: now,
-      updatedAt: now,
+      uid: user.uid, title: String(b.title || 'Untitled').slice(0, 200), videoUrl: b.videoUrl, language: String(b.language || 'unknown').slice(0, 24),
+      status: 'ready' as const, media: b.media === 'audio' ? 'audio' : 'video', sizeBytes: bytes,
+      durationSeconds: Number(b.durationSeconds) || 0, createdAt: now, updatedAt: now,
+      ...(b.thumbnailUrl ? { thumbnailUrl: b.thumbnailUrl } : {}),
+      ...packEditor({ segments: cleanSegments(b.segments), style: b.style, wordStyles: b.wordStyles }),
     };
-    await ref.set(project);
-    return NextResponse.json({ project: { id: ref.id, ...project } });
+    const ref = await adminDb.collection(COLLECTIONS.projects).add(project);
+    // The storage meter never moved because nothing ever updated it.
+    if (bytes) await adminDb.collection(COLLECTIONS.users).doc(user.uid).update({ 'usage.storageBytes': FieldValue.increment(bytes) }).catch(() => {});
+    return NextResponse.json({ project: { id: ref.id, title: project.title } });
   } catch (e: any) {
-    console.error('[projects POST] error:', e?.message);
-    return NextResponse.json({ error: e?.message || 'Create failed' }, { status: 500 });
+    console.error('[projects POST]', e?.message);
+    return NextResponse.json({ error: e?.message || 'Could not create the project' }, { status: e?.status || 500 });
   }
 }

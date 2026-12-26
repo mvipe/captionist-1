@@ -52,7 +52,7 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
-      <h1 className="text-3xl font-extrabold">Account</h1>
+      <h1 className="page-title">Account</h1>
 
       {/* Account card */}
       <div className="surface p-6">

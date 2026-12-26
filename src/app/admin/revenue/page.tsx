@@ -80,7 +80,7 @@ export default function AdminRevenue() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-3xl font-extrabold">Revenue</h1>
+        <h1 className="page-title">Revenue</h1>
         <button onClick={exportCsv} className="btn-primary !py-2.5 text-sm">
           <Download size={16} /> Export CSV
         </button>

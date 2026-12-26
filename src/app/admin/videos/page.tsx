@@ -27,7 +27,7 @@ export default function AdminVideoUpload() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-3xl font-extrabold">Upload Video for Captioning</h1>
+      <h1 className="page-title">Upload Video for Captioning</h1>
       <Uploader />
     </div>
   );

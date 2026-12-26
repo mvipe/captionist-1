@@ -16,6 +16,8 @@ declare global {
   }
 }
 
+const inr = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+
 function loadRazorpay(): Promise<boolean> {
   return new Promise((resolve) => {
     if (window.Razorpay) return resolve(true);
@@ -43,7 +45,7 @@ function CheckoutInner() {
   const [paying, setPaying] = useState(false);
 
   useEffect(() => {
-    if (!loading && !user) router.replace(`/sign-in?next=/checkout?plan=${planId}%26billing=${billing}`);
+    if (!loading && !user) router.replace(`/sign-in?next=${encodeURIComponent(`/checkout?plan=${planId}&billing=${billing}`)}`);
   }, [loading, user, router, planId, billing]);
 
   const months = billing === 'yearly' ? 12 : 1;
@@ -175,11 +177,11 @@ function CheckoutInner() {
           </ul>
 
           <div className="mt-6 space-y-2 border-t pt-5 text-sm" style={{ borderColor: 'var(--border)' }}>
-            <Row label="Subtotal" value={`₹${gross.toFixed(0)}`} />
-            {discount > 0 && <Row label={`Discount (${appliedCode})`} value={`− ₹${discount.toFixed(0)}`} accent />}
+            <Row label="Subtotal" value={inr(gross)} />
+            {discount > 0 && <Row label={`Discount (${appliedCode})`} value={`− ${inr(discount)}`} accent />}
             <div className="flex items-center justify-between pt-2 text-lg font-extrabold">
               <span>Total</span>
-              <span>₹{total.toFixed(0)}</span>
+              <span>{inr(total)}</span>
             </div>
           </div>
         </div>
@@ -220,10 +222,10 @@ function CheckoutInner() {
 
           <div className="surface p-7">
             <button onClick={pay} disabled={paying} className="btn-primary w-full !py-4 disabled:opacity-50">
-              {paying ? <Loader2 size={18} className="animate-spin" /> : `Pay ₹${total.toFixed(0)}`}
+              {paying ? <Loader2 size={18} className="animate-spin" /> : `Pay ${inr(total)}`}
             </button>
             <div className="mt-4 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-              <ShieldCheck size={14} /> Secured by Razorpay · UPI, Cards, Netbanking
+              <ShieldCheck size={14} /> Secured by Razorpay. Pay by UPI, card or netbanking.
             </div>
           </div>
         </div>

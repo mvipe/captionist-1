@@ -1,115 +1,84 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { getSessionUser } from '@/lib/session';
-import { transcribeBuffer } from '@/lib/openai';
+import { planFor, transcribe } from '@/lib/stt';
+import { parseLanguageTag } from '@/lib/languages';
 import { adminDb } from '@/lib/firebaseAdmin';
 import { COLLECTIONS } from '@/lib/collections';
 import { PLANS } from '@/types';
 import { FieldValue } from 'firebase-admin/firestore';
 
 export const runtime = 'nodejs';
-/** Two models now run per chunk (accurate text + word timings), in parallel.
- *  Vercel Hobby clamps this to its own cap; Pro honours up to 300 s. */
 export const maxDuration = 300;
 
 const CACHE_COL = 'transcribecachecaptionist';
-const MAX_BYTES = 25 * 1024 * 1024;
-/** Bump whenever the transcription/post-processing pipeline changes, so old
- *  cached transcripts (produced by the previous rules) are never re-served.
- *   v4 = relaxed segment filtering + gap fill
- *   v5 = partial-gap fill
- *   v6 = recall-first filtering + 64 kbps audio
- *   v7 = DUAL-MODEL: gpt-4o-transcribe text aligned onto whisper-1 word
- *        timestamps, no destructive duration clamp, no tail-word dropping
- *   v8 = short windows + VAD-constrained word placement, so timing errors
- *        cannot accumulate and recovered words never land on silence
- *   v9 = two-sided window overlap (no more boundary word loss), rolling context
- *        prompt instead of canned priming, 96 kbps audio, and the accurate
- *        model's failures are reported instead of silently swallowed
- *   v10 = language handling fixed: no Devanagari priming forcing English into
- *        Hindi script, real language picker, Latin-script auto-guard. Bumped so
- *        no pre-fix (wrong-language) transcript is ever served from cache. */
-const TRANSCRIBE_VERSION = 'v10';
+/** Bump when engine output handling changes, so old results are not re-served. */
+const VERSION = 'v11';
+const MAX_BYTES = 4.4 * 1024 * 1024;
 
-/**
- * Transcribes ONE audio window (uploaded to Storage by the client) and returns
- * its captions in window-local time.
- *
- * Windows are short (40-60 s) and several run at once, so this endpoint is hit
- * many times per video. It is used for the main pass, for coverage recovery and
- * for the re-sync pass alike, which is what keeps all three identical.
- */
+/** GET ?language=hi → how the browser should cut the audio. Costs nothing. */
+export async function GET(req: NextRequest) {
+  const user = await getSessionUser(req);
+  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const plan = planFor(parseLanguageTag(req.nextUrl.searchParams.get('language')).code);
+  if (!plan.engine) return NextResponse.json({ error: 'No transcription key is configured on the server.' }, { status: 503 });
+  return NextResponse.json(plan);
+}
+
+/** POST multipart: one WAV clip in, timed words out. */
 export async function POST(req: NextRequest) {
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   try {
-    const { audioUrl, language, speech, context } = await req.json();
-    if (!audioUrl || typeof audioUrl !== 'string') {
-      return NextResponse.json({ error: 'audioUrl is required' }, { status: 400 });
+    const form = await req.formData();
+    const file = form.get('audio');
+    if (!(file instanceof Blob)) return NextResponse.json({ error: 'audio is required' }, { status: 400 });
+    if (file.size > MAX_BYTES) return NextResponse.json({ error: 'Clip is too large' }, { status: 413 });
+    const audio = Buffer.from(await file.arrayBuffer());
+    // Only the 16 kHz mono WAV our own client makes: its length can be trusted
+    // because it is computed from the bytes, not from anything the caller says.
+    if (audio.length < 1000 || audio.toString('latin1', 0, 4) !== 'RIFF' || audio.readUInt32LE(24) !== 16000 || audio.readUInt16LE(22) !== 1) {
+      return NextResponse.json({ error: 'Unsupported audio' }, { status: 400 });
     }
-    const looksLikeFirebase = audioUrl.startsWith('https://firebasestorage.googleapis.com/');
-    const ownsPath = audioUrl.includes(encodeURIComponent(`captionist/${user.uid}/`)) ||
-      audioUrl.includes(`captionist%2F${user.uid}%2F`);
-    if (!looksLikeFirebase || !ownsPath) {
-      return NextResponse.json({ error: 'Invalid audio URL' }, { status: 400 });
-    }
+    const duration = (audio.length - 44) / 32000;
 
-    const plan = PLANS.find((p) => p.id === user.plan)!;
-    if (user.usage.transcriptionSecondsUsed / 60 >= plan.limits.transcriptionMinutes) {
-      return NextResponse.json({ error: 'Transcription limit reached for your plan. Please upgrade.' }, { status: 402 });
-    }
-
-    const mediaRes = await fetch(audioUrl);
-    if (!mediaRes.ok) return NextResponse.json({ error: `Could not fetch audio (HTTP ${mediaRes.status})` }, { status: 502 });
-    const buffer = Buffer.from(await mediaRes.arrayBuffer());
-    if (buffer.byteLength > MAX_BYTES) {
-      return NextResponse.json({ error: 'Audio chunk exceeds 25 MB' }, { status: 413 });
+    const plan = PLANS.find((p) => p.id === user.plan) || PLANS[0];
+    if ((user.usage?.transcriptionSecondsUsed || 0) / 60 >= plan.limits.transcriptionMinutes) {
+      return NextResponse.json({ error: 'You have used all the transcription minutes in your plan. Please upgrade.' }, { status: 402 });
     }
 
-    const lang = language === 'auto' ? undefined : language;
+    const json = (k: string): any => { try { return JSON.parse(String(form.get(k) || 'null')); } catch { return null; } };
+    const { code, script } = parseLanguageTag(String(form.get('language') || 'auto'));
+    const keyterms: string[] = (Array.isArray(json('keyterms')) ? json('keyterms') : [])
+      .map((k: any) => String(k).trim()).filter(Boolean).slice(0, 50);
+    const speech = (Array.isArray(json('speech')) ? json('speech') : [])
+      .filter((s: any) => Array.isArray(s) && s[1] > s[0]).slice(0, 400).map((s: any) => [Number(s[0]), Number(s[1])] as [number, number]);
 
-    // Voice-activity spans for THIS window, in its own time base. They change
-    // where recovered words land, so they belong in the cache key.
-    const speechSpans: Array<[number, number]> = Array.isArray(speech)
-      ? speech
-          .filter((s: any) => Array.isArray(s) && s.length === 2 && isFinite(s[0]) && isFinite(s[1]) && s[1] > s[0])
-          .slice(0, 400)
-          .map((s: any) => [Number(s[0]), Number(s[1])] as [number, number])
-      : [];
-    const speechKey = speechSpans.map(([a, b]) => `${a.toFixed(1)}-${b.toFixed(1)}`).join(',');
-
-    // The rolling context changes what the models return, so it is part of the key.
-    const ctx = typeof context === 'string' ? context.replace(/\s+/g, ' ').trim().slice(-400) : '';
-
-    const hash = crypto.createHash('sha256').update(buffer)
-      .update(`|${lang || 'auto'}|${TRANSCRIBE_VERSION}|${speechKey}|${ctx}`).digest('hex');
+    const engineKey = planFor(code).engine;
+    const hash = crypto.createHash('sha256').update(audio)
+      .update(`|${VERSION}|${engineKey}|${code}|${script}|${keyterms.join(',')}`).digest('hex');
     const cacheRef = adminDb.collection(CACHE_COL).doc(hash);
-    const cached = await cacheRef.get();
+    const cached = (await cacheRef.get().catch(() => null))?.data() as any;
+    if (cached?.w) return NextResponse.json({ words: JSON.parse(cached.w), language: cached.language, engine: cached.engine, cached: true });
 
-    let result: { language: string; duration: number; text: string; segments: any[]; meta?: any };
-    if (cached.exists) {
-      result = cached.data() as any;
-    } else {
-      result = await transcribeBuffer(buffer, 'audio.mp3', 'audio/mpeg', lang, speechSpans, ctx);
-      await cacheRef.set({ ...result, version: TRANSCRIBE_VERSION, createdAt: Date.now() }).catch(() => {});
+    const r = await transcribe({ audio, filename: 'clip.wav', mime: 'audio/wav', duration, language: code, script, keyterms, speech });
+    const words = r.words.map((w) => [w.text, Math.round(w.start * 1000) / 1000, Math.round(w.end * 1000) / 1000, w.measured ? 1 : 0]);
+
+    // Do not cache a backup engine's answer: the preferred one may be back in a minute.
+    if (!r.failures.length) {
+      await cacheRef.set({ w: JSON.stringify(words), language: r.language, engine: r.engine, version: VERSION, createdAt: Date.now() }).catch(() => {});
+    }
+    // Second looks at a quiet spot are on us — the user already paid for those seconds.
+    if (!(form.get('recheck') && duration <= 16)) {
       await adminDb.collection(COLLECTIONS.users).doc(user.uid).update({
-        'usage.transcriptionSecondsUsed': FieldValue.increment(Math.round(result.duration || 0)),
-        updatedAt: Date.now(),
+        'usage.transcriptionSecondsUsed': FieldValue.increment(Math.round(duration * 10) / 10), updatedAt: Date.now(),
       }).catch(() => {});
     }
-
-    return NextResponse.json({
-      language: result.language,
-      duration: result.duration,
-      // Plain transcript for this window — the client feeds its tail to the next
-      // window as context.
-      text: result.text,
-      segments: result.segments,
-      meta: result.meta || null,
-    });
+    return NextResponse.json({ words, language: r.language, engine: r.engine, notRoman: !!r.notRoman });
   } catch (e: any) {
-    console.error('[transcribe-chunk] error:', e?.message);
-    return NextResponse.json({ error: e?.message || 'Transcription failed' }, { status: 500 });
+    console.error('[transcribe-chunk]', e?.message);
+    const status = [400, 413, 503].includes(e?.status) ? e.status : 502;
+    return NextResponse.json({ error: e?.message || 'Transcription failed' }, { status });
   }
 }
