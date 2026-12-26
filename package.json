@@ -9,11 +9,13 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "@breezystack/lamejs": "^1.2.7",
+    "@shiguredo/rnnoise-wasm": "^2025.1.5",
+    "fflate": "^0.8.4",
     "firebase": "^10.12.2",
     "firebase-admin": "^12.1.0",
     "framer-motion": "^11.2.10",
     "lucide-react": "^0.383.0",
+    "mediabunny": "^1.66.8",
     "next": "14.2.4",
     "openai": "^4.52.0",
     "razorpay": "^2.9.4",
